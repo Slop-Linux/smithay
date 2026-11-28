@@ -36,6 +36,7 @@ pub struct GbmFramebufferExporter<A: AsFd + 'static> {
     drm_node: Option<DrmNode>,
     #[cfg_attr(not(feature = "wayland_frontend"), allow(unused))]
     import_node: NodeFilter,
+    framebuffer_device: Option<DrmDeviceFd>,
 }
 
 impl<A: AsFd + 'static> GbmFramebufferExporter<A> {
@@ -52,7 +53,19 @@ impl<A: AsFd + 'static> GbmFramebufferExporter<A> {
             gbm,
             drm_node,
             import_node,
+            framebuffer_device: None,
         }
+    }
+
+    /// Adds the framebuffers on `drm`, the device fd the GBM device allocates and imports on,
+    /// instead of the fd passed to [`ExportFramebuffer::add_framebuffer`].
+    ///
+    /// GEM handles are per open file: a GBM device on its own open file of the KMS node keeps its
+    /// handles out of the handle namespace of the DRM master fd (and of another GBM device on it),
+    /// and framebuffers added on that file can still be committed through the master fd.
+    pub fn with_framebuffer_device(mut self, drm: DrmDeviceFd) -> Self {
+        self.framebuffer_device = Some(drm);
+        self
     }
 }
 
@@ -67,6 +80,7 @@ impl<A: AsFd + 'static> ExportFramebuffer<GbmBuffer> for GbmFramebufferExporter<
         buffer: ExportBuffer<'_, GbmBuffer>,
         use_opaque: bool,
     ) -> Result<Option<Self::Framebuffer>, Self::Error> {
+        let drm = self.framebuffer_device.as_ref().unwrap_or(drm);
         let framebuffer = match buffer {
             #[cfg(feature = "wayland_frontend")]
             ExportBuffer::Wayland(wl_buffer) => {

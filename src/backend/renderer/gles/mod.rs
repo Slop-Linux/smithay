@@ -834,6 +834,13 @@ impl GlesRenderer {
         self.context_lost
     }
 
+    /// Checks the reset status outside of a frame, so a reset that happened while nothing was
+    /// rendered is noticed too.
+    pub fn poll_context_lost(&mut self) -> Result<(), GlesError> {
+        unsafe { self.egl.make_current()? };
+        self.check_reset()
+    }
+
     /// Queries glGetGraphicsResetStatus of the current context (created with
     /// LOSE_CONTEXT_ON_RESET) and fails with [`GlesError::ContextLost`] once a reset was seen.
     fn check_reset(&mut self) -> Result<(), GlesError> {
