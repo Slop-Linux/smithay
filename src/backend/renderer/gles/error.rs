@@ -88,6 +88,9 @@ pub enum GlesError {
     /// Blocking for a synchronization primitive failed
     #[error("Blocking for a synchronization primitive got interrupted")]
     SyncInterrupted,
+    /// The context was lost to a GPU reset (glGetGraphicsResetStatus)
+    #[error("The GL context was lost to a GPU reset (status {0:#x})")]
+    ContextLost(ffi::types::GLenum),
 }
 
 impl From<GlesError> for SwapBuffersError {
@@ -100,7 +103,8 @@ impl From<GlesError> for SwapBuffersError {
             | x @ GlesError::GLFunctionLoaderError
             | x @ GlesError::GLExtensionNotSupported(_)
             | x @ GlesError::EGLExtensionNotSupported(_)
-            | x @ GlesError::GLVersionNotSupported(_) => SwapBuffersError::ContextLost(Box::new(x)),
+            | x @ GlesError::GLVersionNotSupported(_)
+            | x @ GlesError::ContextLost(_) => SwapBuffersError::ContextLost(Box::new(x)),
             GlesError::ContextActivationError(err) => err.into(),
             x @ GlesError::FramebufferBindingError
             | x @ GlesError::BindBufferEGLError(_)
@@ -129,7 +133,8 @@ impl From<GlesError> for SwapBuffersError {
             | x @ GlesError::GLFunctionLoaderError
             | x @ GlesError::GLExtensionNotSupported(_)
             | x @ GlesError::EGLExtensionNotSupported(_)
-            | x @ GlesError::GLVersionNotSupported(_) => SwapBuffersError::ContextLost(Box::new(x)),
+            | x @ GlesError::GLVersionNotSupported(_)
+            | x @ GlesError::ContextLost(_) => SwapBuffersError::ContextLost(Box::new(x)),
             GlesError::ContextActivationError(err) => err.into(),
             x @ GlesError::FramebufferBindingError
             | x @ GlesError::MappingError

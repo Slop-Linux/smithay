@@ -2620,6 +2620,22 @@ where
         self.swapchain.reset_buffers();
     }
 
+    /// Replaces the allocator of the primary plane swapchain and the framebuffer exporter, e.g. with
+    /// ones on a recreated GBM device after the renderer of the old one was lost to a GPU reset.
+    ///
+    /// The swapchain buffers are reallocated with the new allocator; buffers still on screen stay
+    /// alive until they are replaced. `gbm` replaces the device of the cursor plane buffers.
+    pub fn set_allocator(&mut self, allocator: A, framebuffer_exporter: F, gbm: Option<GbmDevice<G>>) {
+        self.swapchain.allocator = allocator;
+        self.swapchain.reset_buffers();
+        self.framebuffer_exporter = framebuffer_exporter;
+        if let (Some(cursor_state), Some(gbm)) = (self.cursor_state.as_mut(), gbm) {
+            cursor_state.allocator =
+                GbmAllocator::new(gbm.clone(), GbmBufferFlags::CURSOR | GbmBufferFlags::WRITE);
+            cursor_state.framebuffer_exporter = GbmFramebufferExporter::new(gbm, NodeFilter::None);
+        }
+    }
+
     /// Reset the age for all buffers.
     ///
     /// This can be used to efficiently clear the damage history without having to

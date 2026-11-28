@@ -387,6 +387,7 @@ pub struct GlesRenderer {
     pub(crate) extensions: Vec<String>,
     is_software: bool,
     capabilities: Vec<Capability>,
+    context_lost: bool,
 
     // shaders
     tex_program: GlesTexProgram,
@@ -727,6 +728,7 @@ impl GlesRenderer {
             is_software,
             gl_version,
             capabilities,
+            context_lost: false,
 
             tex_program,
             solid_program,
@@ -824,6 +826,27 @@ impl GlesRenderer {
     /// Returns whether the underlying EGLContext is known to be a software renderer.
     pub fn is_software(&self) -> bool {
         self.is_software
+    }
+
+    /// Returns whether the context was lost to a GPU reset. A lost context stays lost: the renderer,
+    /// its EGLDisplay and everything imported into it have to be recreated.
+    pub fn is_context_lost(&self) -> bool {
+        self.context_lost
+    }
+
+    /// Queries glGetGraphicsResetStatus of the current context (created with
+    /// LOSE_CONTEXT_ON_RESET) and fails with [`GlesError::ContextLost`] once a reset was seen.
+    fn check_reset(&mut self) -> Result<(), GlesError> {
+        if !self.context_lost {
+            let status = unsafe { self.gl.GetGraphicsResetStatus() };
+            if status == ffi::NO_ERROR {
+                return Ok(());
+            }
+            error!(status = format_args!("{status:#x}"), "GL context lost to a GPU reset");
+            self.context_lost = true;
+            return Err(GlesError::ContextLost(status));
+        }
+        Err(GlesError::ContextLost(ffi::UNKNOWN_CONTEXT_RESET))
     }
 
     fn export_sync_point(&self) -> Option<SyncPoint> {
@@ -2199,6 +2222,7 @@ impl Renderer for GlesRenderer {
         'buffer: 'frame,
     {
         target.0.make_current(&self.gl, &self.egl)?;
+        self.check_reset()?;
 
         // Collect last frame's timestamps.
         self.profiler.collect(&self.gl);
@@ -2515,6 +2539,8 @@ impl GlesFrame<'_, '_> {
         if let Some(sync_point) = self.renderer.export_sync_point() {
             // Sync after glFlush in export_sync_point() and right before returning.
             self.renderer.profiler.sync_gpu(&self.renderer.gl);
+            // The flush submitted the frame; a failed submission marks the context lost.
+            self.renderer.check_reset()?;
             return Ok(sync_point);
         }
 
@@ -2524,6 +2550,7 @@ impl GlesFrame<'_, '_> {
         unsafe {
             self.renderer.gl.Finish();
         }
+        self.renderer.check_reset()?;
         Ok(SyncPoint::signaled())
     }
 

@@ -287,6 +287,12 @@ impl EGLContext {
             }
         }
 
+        // A GPU reset loses the context (EGL_EXT_create_context_robustness) and is reported through
+        // glGetGraphicsResetStatus, so the renderer can be recreated instead of rendering into a dead
+        // context.
+        context_attributes.push(ffi::egl::CONTEXT_OPENGL_RESET_NOTIFICATION_STRATEGY_EXT as i32);
+        context_attributes.push(ffi::egl::LOSE_CONTEXT_ON_RESET_EXT as i32);
+
         context_attributes.push(ffi::egl::NONE as i32);
 
         trace!("Creating EGL context...");
