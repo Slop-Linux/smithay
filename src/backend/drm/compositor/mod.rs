@@ -2950,6 +2950,24 @@ where
             return Err(None);
         }
 
+        let has_underlay = self
+            .planes
+            .overlay
+            .iter()
+            .filter(|plane| {
+                self.surface.plane_info().zpos.unwrap_or_default() > plane.zpos.unwrap_or_default()
+            })
+            .any(|plane| frame_state.is_assigned(plane.handle));
+
+        if has_underlay {
+            trace!(
+                "failed to assign element {:?} to primary {:?}, already has underlay",
+                element.id(),
+                self.surface.plane()
+            );
+            return Err(None);
+        }
+
         let element_config = self.element_config(
             renderer,
             element,
@@ -2977,24 +2995,6 @@ where
                 );
                 return Err(None);
             }
-        }
-
-        let has_underlay = self
-            .planes
-            .overlay
-            .iter()
-            .filter(|plane| {
-                self.surface.plane_info().zpos.unwrap_or_default() > plane.zpos.unwrap_or_default()
-            })
-            .any(|plane| frame_state.is_assigned(plane.handle));
-
-        if has_underlay {
-            trace!(
-                "failed to assign element {:?} to primary {:?}, already has underlay",
-                element.id(),
-                self.surface.plane()
-            );
-            return Err(None);
         }
 
         if element_config.failed_planes.primary {
@@ -3754,7 +3754,42 @@ where
             return Err(None);
         }
 
-        let element_config = self.element_config(
+        let overlaps_with_primary_plane_element = primary_plane_elements.iter().any(|e| {
+            let other_geometry = e.geometry(scale);
+            other_geometry.overlaps(element_geometry)
+        });
+
+        let primary_plane_has_alpha = frame_state
+            .plane_buffer(self.surface.plane())
+            .map(|state| has_alpha(state.format().code))
+            .unwrap_or(false);
+
+        // A buffer no framebuffer can be added for (e.g. a render-only modifier) is only a reason to
+        // announce the scan-out tranche if some plane could take the element. Otherwise a client
+        // following the tranche gets back the default one for its scan-out capable buffer, and
+        // re-allocates forever.
+        let plane_available = self.planes.overlay.iter().any(|plane| {
+            let is_underlay =
+                self.surface.plane_info().zpos.unwrap_or_default() > plane.zpos.unwrap_or_default();
+
+            !frame_state.is_assigned(plane.handle)
+                && (if is_underlay {
+                    element_is_opaque && primary_plane_has_alpha
+                } else {
+                    !overlaps_with_primary_plane_element
+                })
+                && !self
+                    .planes
+                    .overlay
+                    .iter()
+                    .filter(|info| {
+                        info.handle != plane.handle
+                            && info.zpos.unwrap_or_default() <= plane.zpos.unwrap_or_default()
+                    })
+                    .any(|info| frame_state.overlaps(info.handle, element_geometry))
+        });
+
+        let element_config = match self.element_config(
             renderer,
             element,
             element_zindex,
@@ -3764,17 +3799,12 @@ where
             output_transform,
             output_geometry,
             false,
-        )?;
-
-        let overlaps_with_primary_plane_element = primary_plane_elements.iter().any(|e| {
-            let other_geometry = e.geometry(scale);
-            other_geometry.overlaps(element_config.geometry)
-        });
-
-        let primary_plane_has_alpha = frame_state
-            .plane_buffer(self.surface.plane())
-            .map(|state| has_alpha(state.format().code))
-            .unwrap_or(false);
+        ) {
+            Ok(element_config) => element_config,
+            Err(err) => {
+                return Err(Option::<RenderingReason>::from(err).filter(|_| plane_available));
+            }
+        };
 
         let previous_frame_state = self
             .pending_frame
