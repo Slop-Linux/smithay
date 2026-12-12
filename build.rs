@@ -125,7 +125,30 @@ fn test_gbm_bo_create_with_modifiers2() {
     }
 }
 
+#[cfg(feature = "renderer_vulkan")]
+fn vulkan_shaders() {
+    use std::{env, path::PathBuf, process::Command};
+
+    let out = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let dir = PathBuf::from("src/backend/renderer/vulkan/shaders");
+    println!("cargo:rerun-if-changed={}", dir.join("common.glsl").display());
+    for name in ["quad.vert", "quad.frag"] {
+        let source = dir.join(name);
+        println!("cargo:rerun-if-changed={}", source.display());
+        let status = Command::new("glslangValidator")
+            .args(["-V", "--target-env", "vulkan1.3", "-o"])
+            .arg(out.join(format!("{name}.spv")))
+            .arg(&source)
+            .status()
+            .expect("glslangValidator is required to build the Vulkan renderer");
+        assert!(status.success(), "compiling {name} failed");
+    }
+}
+
 fn main() {
+    #[cfg(feature = "renderer_vulkan")]
+    vulkan_shaders();
+
     #[cfg(any(feature = "backend_egl", feature = "renderer_gl"))]
     gl_generate();
 
