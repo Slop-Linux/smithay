@@ -14,6 +14,8 @@ use crate::backend::{allocator::Buffer, renderer::element::UnderlyingStorage};
 use super::{DrmDeviceFd, Framebuffer};
 
 #[cfg(feature = "backend_drm")]
+pub mod dmabuf;
+#[cfg(feature = "backend_drm")]
 pub mod dumb;
 #[cfg(feature = "backend_gbm")]
 pub mod gbm;

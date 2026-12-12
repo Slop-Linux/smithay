@@ -64,6 +64,7 @@ pub struct VulkanFrame<'frame, 'buffer> {
     /// Image drawn into, with the projection of the output saved while an offscreen target is active.
     current: Arc<ImageInner>,
     saved_projection: Option<Matrix3<f32>>,
+    clip: Option<RoundedClip>,
     instances: Vec<u8>,
     ops: Vec<Op>,
     images: Vec<Arc<ImageInner>>,
@@ -103,6 +104,7 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
             transform,
             size,
             saved_projection: None,
+            clip: None,
             instances,
             ops: Vec::new(),
             images,
@@ -176,6 +178,11 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
             clear: clear.map(|color| color.components()),
         });
         Ok(())
+    }
+
+    /// Clips the following [`Frame`] texture and solid draws to a rounded rectangle.
+    pub fn set_clip(&mut self, clip: Option<RoundedClip>) {
+        self.clip = clip;
     }
 
     /// Returns to drawing into the frame's target.
@@ -621,7 +628,7 @@ impl Frame for VulkanFrame<'_, '_> {
         damage: &[Rectangle<i32, Physical>],
         color: Color32F,
     ) -> Result<(), VulkanError> {
-        self.draw_color(dst, damage, color.components(), None);
+        self.draw_color(dst, damage, color.components(), self.clip);
         Ok(())
     }
 
@@ -643,7 +650,7 @@ impl Frame for VulkanFrame<'_, '_> {
         if texture.0.y_inverted {
             tex_mat = Matrix3::new(1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 1.0) * tex_mat;
         }
-        self.draw_texture(texture, tex_mat, dst, damage, alpha, None);
+        self.draw_texture(texture, tex_mat, dst, damage, alpha, self.clip);
         Ok(())
     }
 

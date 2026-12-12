@@ -314,9 +314,19 @@ impl ImageInner {
 
 /// A texture of the [`VulkanRenderer`].
 #[derive(Debug, Clone)]
-pub struct VulkanTexture(pub(super) Arc<ImageInner>);
+pub struct VulkanTexture(pub(super) Arc<ImageInner>, Arc<()>);
 
 impl VulkanTexture {
+    fn new(image: Arc<ImageInner>) -> Self {
+        Self(image, Arc::new(()))
+    }
+
+    /// Whether this is the only handle to the texture (references held by in-flight GPU work
+    /// do not count: later work on the queue is ordered after them).
+    pub fn is_unique_reference(&mut self) -> bool {
+        Arc::strong_count(&self.1) == 1
+    }
+
     /// Slot of the texture in the bindless array.
     pub fn slot(&self) -> u32 {
         self.0.slot
@@ -1787,7 +1797,7 @@ impl ImportMem for VulkanRenderer {
         let mut image = self.create_image(format, size, vk::ImageUsageFlags::TRANSFER_SRC)?;
         self.upload(&image, data.as_ptr(), size.w as u32, Rectangle::from_size(size))?;
         Arc::get_mut(&mut image).unwrap().y_inverted = flipped;
-        Ok(VulkanTexture(image))
+        Ok(VulkanTexture::new(image))
     }
 
     fn update_memory(
@@ -1874,7 +1884,7 @@ impl ImportMemWl for VulkanRenderer {
                     }
                 }
             }
-            Ok(VulkanTexture(image))
+            Ok(VulkanTexture::new(image))
         })?
     }
 
@@ -1896,11 +1906,11 @@ impl ImportDma for VulkanRenderer {
     ) -> Result<VulkanTexture, VulkanError> {
         let weak = dmabuf.weak();
         if let Some(image) = self.dmabuf_textures.get(&weak) {
-            return Ok(VulkanTexture(image.clone()));
+            return Ok(VulkanTexture::new(image.clone()));
         }
         let image = self.import_dmabuf_image(dmabuf, false)?;
         self.dmabuf_textures.insert(weak, image.clone());
-        Ok(VulkanTexture(image))
+        Ok(VulkanTexture::new(image))
     }
 
     fn dmabuf_formats(&self) -> FormatSet {
@@ -2017,7 +2027,7 @@ impl Bind<VulkanTexture> for VulkanRenderer {
 
 impl Offscreen<VulkanTexture> for VulkanRenderer {
     fn create_buffer(&mut self, format: Fourcc, size: Size<i32, BufferCoord>) -> Result<VulkanTexture, VulkanError> {
-        Ok(VulkanTexture(self.create_image(
+        Ok(VulkanTexture::new(self.create_image(
             format,
             size,
             vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST,
