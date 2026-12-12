@@ -150,7 +150,7 @@ impl fmt::Debug for VulkanAllocator {
 
 impl VulkanAllocator {
     /// Maximum supported version instance version that may be used with the allocator.
-    pub const MAX_INSTANCE_VERSION: Version = Version::VERSION_1_3;
+    pub const MAX_INSTANCE_VERSION: Version = Version::VERSION_1_4;
 
     /// Returns the list of device extensions required by the Vulkan allocator.
     ///
@@ -194,7 +194,7 @@ impl VulkanAllocator {
     pub fn new(phd: &PhysicalDevice, default_usage: ImageUsageFlags) -> Result<VulkanAllocator, Error> {
         // Panic if the instance version is too high
         if phd.instance().api_version() > Self::MAX_INSTANCE_VERSION {
-            panic!("Exceeded maximum instance api version for VulkanAllocator (1.3 max)")
+            panic!("Exceeded maximum instance api version for VulkanAllocator (1.4 max)")
         }
 
         // VUID-VkPhysicalDeviceImageFormatInfo2-usage-requiredbitmask
