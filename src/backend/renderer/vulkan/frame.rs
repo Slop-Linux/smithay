@@ -5,8 +5,8 @@ use cgmath::{Matrix3, SquareMatrix, Vector2};
 use tracing::warn;
 
 use super::{
-    attach_write_fence, ImageInner, Instance, PushConstants, VulkanError, VulkanRenderer, VulkanTarget,
-    VulkanTexture, QUAD_CLIP, QUAD_TEXTURE, QUAD_TINT,
+    attach_write_fence, ImageInner, Instance, PushConstants, VulkanError, VulkanPipeline, VulkanRenderer,
+    VulkanTarget, VulkanTexture, COLOR_LAYERS, QUAD_CLIP, QUAD_TEXTURE, QUAD_TINT,
 };
 use crate::{
     backend::renderer::{sync::SyncPoint, Color32F, DebugFlags, Frame, FrameContext, Renderer, Texture},
@@ -15,8 +15,30 @@ use crate::{
 
 #[derive(Debug)]
 enum Op {
-    Draw { first: u32, count: u32 },
-    Clear { color: [f32; 4], rects: Vec<vk::ClearRect> },
+    Draw {
+        pipeline: VulkanPipeline,
+        offset: usize,
+        stride: usize,
+        count: u32,
+        proj: [[f32; 4]; 2],
+    },
+    Clear {
+        color: [f32; 4],
+        rects: Vec<vk::ClearRect>,
+    },
+    /// Switches the render target, optionally clearing all of it.
+    Target {
+        image: Arc<ImageInner>,
+        clear: Option<[f32; 4]>,
+    },
+    /// Copies between images outside of rendering.
+    Blit {
+        src: Arc<ImageInner>,
+        src_rect: Rectangle<i32, BufferCoord>,
+        dst: Arc<ImageInner>,
+        dst_rect: Rectangle<i32, BufferCoord>,
+        filter: vk::Filter,
+    },
 }
 
 /// Rounded clip of a quad in drawing space.
@@ -30,7 +52,7 @@ pub struct RoundedClip {
 
 /// Handle to the currently rendered frame during [`VulkanRenderer::render`](Renderer::render).
 ///
-/// Draw calls append quad instances; nothing is recorded until [`Frame::finish`].
+/// Draw calls append instances; nothing is recorded until [`Frame::finish`].
 #[derive(Debug)]
 pub struct VulkanFrame<'frame, 'buffer> {
     renderer: &'frame mut VulkanRenderer,
@@ -39,11 +61,22 @@ pub struct VulkanFrame<'frame, 'buffer> {
     transform: Transform,
     /// Size of the output after the transform (drawing space).
     size: Size<i32, Physical>,
-    instances: Vec<Instance>,
+    /// Image drawn into, with the projection of the output saved while an offscreen target is active.
+    current: Arc<ImageInner>,
+    saved_projection: Option<Matrix3<f32>>,
+    instances: Vec<u8>,
     ops: Vec<Op>,
     images: Vec<Arc<ImageInner>>,
     waits: Vec<OwnedFd>,
     finished: bool,
+}
+
+fn proj_rows(m: &Matrix3<f32>) -> [[f32; 4]; 2] {
+    [[m[0][0], m[1][0], m[2][0], 0.0], [m[0][1], m[1][1], m[2][1], 0.0]]
+}
+
+fn as_bytes<T: Copy>(value: &T) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(value as *const T as *const u8, mem::size_of::<T>()) }
 }
 
 impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
@@ -64,10 +97,12 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         images.push(target.image.clone());
         Ok(VulkanFrame {
             renderer,
+            current: target.image.clone(),
             target,
             projection: projection(size, transform),
             transform,
             size,
+            saved_projection: None,
             instances,
             ops: Vec::new(),
             images,
@@ -76,19 +111,109 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         })
     }
 
-    /// Appends a quad. `texture` must be the texture whose slot is in `instance.texture`, if any.
-    pub fn push_instance(&mut self, instance: Instance, texture: Option<&VulkanTexture>) {
-        if let Some(texture) = texture {
-            if !self.images.last().is_some_and(|last| Arc::ptr_eq(last, &texture.0)) {
-                self.images.push(texture.0.clone());
+    fn track(&mut self, image: &Arc<ImageInner>) {
+        if !self.images.last().is_some_and(|last| Arc::ptr_eq(last, image)) {
+            self.images.push(image.clone());
+        }
+    }
+
+    /// Appends one instance of `pipeline`. `textures` are the textures the instance samples.
+    pub fn draw_instance<T: Copy>(&mut self, pipeline: VulkanPipeline, instance: &T, textures: &[&VulkanTexture]) {
+        for texture in textures {
+            self.track(&texture.0);
+        }
+        let bytes = as_bytes(instance);
+        let proj = proj_rows(&self.projection);
+        let end = self.instances.len();
+        if let Some(Op::Draw {
+            pipeline: last,
+            offset,
+            stride,
+            count,
+            proj: last_proj,
+        }) = self.ops.last_mut()
+        {
+            if *last == pipeline && *stride == bytes.len() && *offset + *count as usize * *stride == end && *last_proj == proj {
+                *count += 1;
+                self.instances.extend_from_slice(bytes);
+                return;
             }
         }
-        let index = self.instances.len() as u32;
-        self.instances.push(instance);
-        match self.ops.last_mut() {
-            Some(Op::Draw { count, .. }) => *count += 1,
-            _ => self.ops.push(Op::Draw { first: index, count: 1 }),
+        let offset = end.next_multiple_of(16);
+        self.instances.resize(offset, 0);
+        self.instances.extend_from_slice(bytes);
+        self.ops.push(Op::Draw {
+            pipeline,
+            offset,
+            stride: bytes.len(),
+            count: 1,
+            proj,
+        });
+    }
+
+    /// Appends a quad of the built-in pipeline.
+    pub fn push_instance(&mut self, instance: Instance, texture: Option<&VulkanTexture>) {
+        match texture {
+            Some(texture) => self.draw_instance(VulkanPipeline::QUAD, &instance, &[texture]),
+            None => self.draw_instance(VulkanPipeline::QUAD, &instance, &[]),
         }
+    }
+
+    /// Redirects the following draws into `texture` (drawn upright in its own buffer space),
+    /// optionally clearing it first. [`Self::end_offscreen`] returns to the frame's target.
+    pub fn begin_offscreen(&mut self, texture: &VulkanTexture, clear: Option<Color32F>) -> Result<(), VulkanError> {
+        if texture.0.attach_view.is_none() {
+            return Err(VulkanError::NotRenderable);
+        }
+        self.track(&texture.0);
+        let size = Size::<i32, Physical>::from((texture.0.size.w, texture.0.size.h));
+        let projection = projection(size, Transform::Normal);
+        self.saved_projection.get_or_insert(self.projection);
+        self.projection = projection;
+        self.current = texture.0.clone();
+        self.ops.push(Op::Target {
+            image: texture.0.clone(),
+            clear: clear.map(|color| color.components()),
+        });
+        Ok(())
+    }
+
+    /// Returns to drawing into the frame's target.
+    pub fn end_offscreen(&mut self) {
+        if let Some(projection) = self.saved_projection.take() {
+            self.projection = projection;
+        }
+        self.current = self.target.image.clone();
+        self.ops.push(Op::Target {
+            image: self.target.image.clone(),
+            clear: None,
+        });
+    }
+
+    /// Copies `src_rect` of the image currently drawn into (or of `src`) to `dst_rect` of `dst`.
+    pub fn blit(
+        &mut self,
+        src: Option<&VulkanTexture>,
+        src_rect: Rectangle<i32, BufferCoord>,
+        dst: &VulkanTexture,
+        dst_rect: Rectangle<i32, BufferCoord>,
+        filter: vk::Filter,
+    ) {
+        let src = src.map_or_else(|| self.current.clone(), |texture| texture.0.clone());
+        self.track(&src);
+        self.track(&dst.0);
+        self.ops.push(Op::Blit {
+            src,
+            src_rect,
+            dst: dst.0.clone(),
+            dst_rect,
+            filter,
+        });
+    }
+
+    /// Size of the image currently drawn into, in buffer space.
+    pub fn current_size(&self) -> Size<i32, BufferCoord> {
+        self.current.size
     }
 
     /// Draws `texture` mapped by `tex_matrix` (drawing space relative to `dest` → UV), limited to `damage`
@@ -171,110 +296,149 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
             return Ok(SyncPoint::signaled());
         }
         let renderer = &mut *self.renderer;
-        let image = self.target.image.clone();
-        let pipeline = renderer.pipeline(image.format)?;
+        let dev = renderer.dev.clone();
+        let raw = &dev.raw;
 
         let buffer = if self.instances.is_empty() {
             None
         } else {
             let buffer = renderer.host_buffer(self.instances.len())?;
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    self.instances.as_ptr() as *const u8,
-                    buffer.ptr.as_ptr(),
-                    mem::size_of_val(self.instances.as_slice()),
-                )
-            };
+            unsafe { std::ptr::copy_nonoverlapping(self.instances.as_ptr(), buffer.ptr.as_ptr(), self.instances.len()) };
             Some(buffer)
         };
-        let constants = PushConstants {
-            proj_x: [self.projection[0][0], self.projection[1][0], self.projection[2][0], 0.0],
-            proj_y: [self.projection[0][1], self.projection[1][1], self.projection[2][1], 0.0],
-            instances: buffer.as_ref().map_or(0, |buffer| buffer.address),
-        };
+        let address = buffer.as_ref().map_or(0, |buffer| buffer.address);
 
         let command_buffer = renderer.command_buffer()?;
         let mut images = mem::take(&mut self.images);
         images.sort_unstable_by_key(|image| Arc::as_ptr(image));
         images.dedup_by(|a, b| Arc::ptr_eq(a, b));
         renderer.record_acquire(command_buffer, &images);
-
-        let raw = &renderer.dev.raw;
-        let extent = vk::Extent2D {
-            width: image.size.w as u32,
-            height: image.size.h as u32,
-        };
-        let attachments = [vk::RenderingAttachmentInfo::default()
-            .image_view(image.attach_view.unwrap())
-            .image_layout(vk::ImageLayout::GENERAL)
-            .load_op(vk::AttachmentLoadOp::LOAD)
-            .store_op(vk::AttachmentStoreOp::STORE)];
         unsafe {
-            raw.cmd_begin_rendering(
-                command_buffer,
-                &vk::RenderingInfo::default()
-                    .render_area(vk::Rect2D {
-                        offset: vk::Offset2D::default(),
-                        extent,
-                    })
-                    .layer_count(1)
-                    .color_attachments(&attachments),
-            );
-            raw.cmd_set_viewport(
-                command_buffer,
-                0,
-                &[vk::Viewport {
-                    x: 0.0,
-                    y: 0.0,
-                    width: extent.width as f32,
-                    height: extent.height as f32,
-                    min_depth: 0.0,
-                    max_depth: 1.0,
-                }],
-            );
-            raw.cmd_set_scissor(
-                command_buffer,
-                0,
-                &[vk::Rect2D {
-                    offset: vk::Offset2D::default(),
-                    extent,
-                }],
-            );
-            raw.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, pipeline);
             raw.cmd_bind_descriptor_sets(
                 command_buffer,
                 vk::PipelineBindPoint::GRAPHICS,
                 renderer.pipeline_layout,
                 0,
-                &[renderer.dev.bindless.set],
+                &[dev.bindless.set],
                 &[],
-            );
-            raw.cmd_push_constants(
-                command_buffer,
-                renderer.pipeline_layout,
-                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
-                0,
-                std::slice::from_raw_parts(
-                    &constants as *const PushConstants as *const u8,
-                    mem::size_of::<PushConstants>(),
-                ),
-            );
-            for op in &self.ops {
-                match op {
-                    Op::Draw { first, count } => raw.cmd_draw(command_buffer, 4, *count, 0, *first),
-                    Op::Clear { color, rects } => {
-                        let clear = [vk::ClearAttachment {
-                            aspect_mask: vk::ImageAspectFlags::COLOR,
-                            color_attachment: 0,
-                            clear_value: vk::ClearValue {
-                                color: vk::ClearColorValue { float32: *color },
+            )
+        };
+
+        let mut current = self.target.image.clone();
+        let mut pending_clear = None;
+        let mut rendering = false;
+        let mut bound = None;
+        for op in &self.ops {
+            match op {
+                Op::Target { image, clear } => {
+                    if rendering {
+                        unsafe { raw.cmd_end_rendering(command_buffer) };
+                        rendering = false;
+                        attachment_barrier(raw, command_buffer);
+                    }
+                    current = image.clone();
+                    pending_clear = *clear;
+                }
+                Op::Blit {
+                    src,
+                    src_rect,
+                    dst,
+                    dst_rect,
+                    filter,
+                } => {
+                    if rendering {
+                        unsafe { raw.cmd_end_rendering(command_buffer) };
+                        rendering = false;
+                    }
+                    attachment_barrier(raw, command_buffer);
+                    let offsets = |rect: &Rectangle<i32, BufferCoord>| {
+                        [
+                            vk::Offset3D {
+                                x: rect.loc.x,
+                                y: rect.loc.y,
+                                z: 0,
                             },
-                        }];
-                        raw.cmd_clear_attachments(command_buffer, &clear, rects);
+                            vk::Offset3D {
+                                x: rect.loc.x + rect.size.w,
+                                y: rect.loc.y + rect.size.h,
+                                z: 1,
+                            },
+                        ]
+                    };
+                    let regions = [vk::ImageBlit2::default()
+                        .src_subresource(COLOR_LAYERS)
+                        .src_offsets(offsets(src_rect))
+                        .dst_subresource(COLOR_LAYERS)
+                        .dst_offsets(offsets(dst_rect))];
+                    unsafe {
+                        raw.cmd_blit_image2(
+                            command_buffer,
+                            &vk::BlitImageInfo2::default()
+                                .src_image(src.image)
+                                .src_image_layout(vk::ImageLayout::GENERAL)
+                                .dst_image(dst.image)
+                                .dst_image_layout(vk::ImageLayout::GENERAL)
+                                .regions(&regions)
+                                .filter(*filter),
+                        )
+                    };
+                    attachment_barrier(raw, command_buffer);
+                }
+                Op::Draw { .. } | Op::Clear { .. } => {
+                    if !rendering {
+                        begin_rendering(raw, command_buffer, &current, pending_clear.take());
+                        rendering = true;
+                    }
+                    match op {
+                        Op::Draw {
+                            pipeline,
+                            offset,
+                            count,
+                            proj,
+                            ..
+                        } => {
+                            let handle = renderer.pipeline(*pipeline, current.format)?;
+                            if bound != Some(handle) {
+                                unsafe { raw.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, handle) };
+                                bound = Some(handle);
+                            }
+                            let constants = PushConstants {
+                                proj_x: proj[0],
+                                proj_y: proj[1],
+                                instances: address + *offset as u64,
+                            };
+                            unsafe {
+                                raw.cmd_push_constants(
+                                    command_buffer,
+                                    renderer.pipeline_layout,
+                                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                                    0,
+                                    as_bytes(&constants),
+                                );
+                                raw.cmd_draw(command_buffer, 4, *count, 0, 0);
+                            }
+                        }
+                        Op::Clear { color, rects } => {
+                            let clear = [vk::ClearAttachment {
+                                aspect_mask: vk::ImageAspectFlags::COLOR,
+                                color_attachment: 0,
+                                clear_value: vk::ClearValue {
+                                    color: vk::ClearColorValue { float32: *color },
+                                },
+                            }];
+                            unsafe { raw.cmd_clear_attachments(command_buffer, &clear, rects) };
+                        }
+                        _ => unreachable!(),
                     }
                 }
             }
-            raw.cmd_end_rendering(command_buffer);
+        }
+        if let Some(color) = pending_clear {
+            begin_rendering(raw, command_buffer, &current, Some(color));
+            rendering = true;
+        }
+        if rendering {
+            unsafe { raw.cmd_end_rendering(command_buffer) };
         }
         renderer.record_release(command_buffer, &images);
         unsafe { raw.end_command_buffer(command_buffer) }?;
@@ -286,6 +450,73 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         }
         renderer.scratch_instances = mem::take(&mut self.instances);
         Ok(SyncPoint::from(fence))
+    }
+}
+
+/// Orders attachment writes and copies before later sampling, copies and attachment access.
+fn attachment_barrier(raw: &ash::Device, command_buffer: vk::CommandBuffer) {
+    let barrier = [vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags2::BLIT)
+        .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE | vk::AccessFlags2::TRANSFER_WRITE)
+        .dst_stage_mask(
+            vk::PipelineStageFlags2::FRAGMENT_SHADER
+                | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT
+                | vk::PipelineStageFlags2::BLIT,
+        )
+        .dst_access_mask(
+            vk::AccessFlags2::SHADER_SAMPLED_READ
+                | vk::AccessFlags2::COLOR_ATTACHMENT_READ
+                | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE
+                | vk::AccessFlags2::TRANSFER_READ
+                | vk::AccessFlags2::TRANSFER_WRITE,
+        )];
+    unsafe { raw.cmd_pipeline_barrier2(command_buffer, &vk::DependencyInfo::default().memory_barriers(&barrier)) };
+}
+
+fn begin_rendering(raw: &ash::Device, command_buffer: vk::CommandBuffer, image: &ImageInner, clear: Option<[f32; 4]>) {
+    let extent = vk::Extent2D {
+        width: image.size.w as u32,
+        height: image.size.h as u32,
+    };
+    let attachments = [vk::RenderingAttachmentInfo::default()
+        .image_view(image.attach_view.unwrap())
+        .image_layout(vk::ImageLayout::GENERAL)
+        .load_op(if clear.is_some() {
+            vk::AttachmentLoadOp::CLEAR
+        } else {
+            vk::AttachmentLoadOp::LOAD
+        })
+        .store_op(vk::AttachmentStoreOp::STORE)
+        .clear_value(vk::ClearValue {
+            color: vk::ClearColorValue {
+                float32: clear.unwrap_or_default(),
+            },
+        })];
+    let area = vk::Rect2D {
+        offset: vk::Offset2D::default(),
+        extent,
+    };
+    unsafe {
+        raw.cmd_begin_rendering(
+            command_buffer,
+            &vk::RenderingInfo::default()
+                .render_area(area)
+                .layer_count(1)
+                .color_attachments(&attachments),
+        );
+        raw.cmd_set_viewport(
+            command_buffer,
+            0,
+            &[vk::Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: extent.width as f32,
+                height: extent.height as f32,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            }],
+        );
+        raw.cmd_set_scissor(command_buffer, 0, &[area]);
     }
 }
 

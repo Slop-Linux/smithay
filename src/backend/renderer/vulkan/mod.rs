@@ -59,7 +59,7 @@ mod error;
 mod frame;
 
 pub use error::VulkanError;
-pub use frame::{build_texture_mat, VulkanFrame, VulkanFrameGuard};
+pub use frame::{build_texture_mat, RoundedClip, VulkanFrame, VulkanFrameGuard};
 
 /// Device extensions the renderer is built on (on top of Vulkan 1.4 core).
 pub const REQUIRED_DEVICE_EXTENSIONS: &[&CStr] = &[
@@ -106,7 +106,7 @@ const COLOR_RANGE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
     layer_count: 1,
 };
 
-const COLOR_LAYERS: vk::ImageSubresourceLayers = vk::ImageSubresourceLayers {
+pub(super) const COLOR_LAYERS: vk::ImageSubresourceLayers = vk::ImageSubresourceLayers {
     aspect_mask: vk::ImageAspectFlags::COLOR,
     mip_level: 0,
     base_array_layer: 0,
@@ -143,6 +143,22 @@ pub struct Instance {
     /// Alpha multiplier of the texture.
     pub alpha: f32,
     _pad: f32,
+}
+
+/// A pipeline registered with [`VulkanRenderer::create_pipeline`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VulkanPipeline(usize);
+
+impl VulkanPipeline {
+    /// The built-in quad pipeline drawing [`Instance`]s.
+    pub const QUAD: VulkanPipeline = VulkanPipeline(0);
+}
+
+#[derive(Debug)]
+struct ShaderPair {
+    vertex: vk::ShaderModule,
+    fragment: vk::ShaderModule,
+    blend: bool,
 }
 
 #[repr(C)]
@@ -454,9 +470,8 @@ pub struct VulkanRenderer {
     submissions: VecDeque<Submission>,
 
     pipeline_layout: vk::PipelineLayout,
-    vertex_shader: vk::ShaderModule,
-    fragment_shader: vk::ShaderModule,
-    pipelines: HashMap<vk::Format, vk::Pipeline>,
+    shaders: Vec<ShaderPair>,
+    pipelines: HashMap<(VulkanPipeline, vk::Format), vk::Pipeline>,
 
     downscale_filter: TextureFilter,
     upscale_filter: TextureFilter,
@@ -468,7 +483,7 @@ pub struct VulkanRenderer {
     dmabuf_targets: HashMap<WeakDmabuf, Arc<ImageInner>>,
 
     /// Scratch storage reused by frames.
-    scratch_instances: Vec<Instance>,
+    scratch_instances: Vec<u8>,
     scratch_images: Vec<Arc<ImageInner>>,
 
     context_id: ContextId<VulkanTexture>,
@@ -586,8 +601,11 @@ impl VulkanRenderer {
         let module = |code: &[u8]| unsafe {
             raw.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&spirv(code)), None)
         };
-        let vertex_shader = module(include_bytes!(concat!(env!("OUT_DIR"), "/quad.vert.spv")))?;
-        let fragment_shader = module(include_bytes!(concat!(env!("OUT_DIR"), "/quad.frag.spv")))?;
+        let quad = ShaderPair {
+            vertex: module(include_bytes!(concat!(env!("OUT_DIR"), "/quad.vert.spv")))?,
+            fragment: module(include_bytes!(concat!(env!("OUT_DIR"), "/quad.frag.spv")))?,
+            blend: true,
+        };
 
         let dmabuf_formats = query_dmabuf_formats(&dev);
         let mem_formats = FORMATS
@@ -614,8 +632,7 @@ impl VulkanRenderer {
             timeline_value: 0,
             submissions: VecDeque::new(),
             pipeline_layout,
-            vertex_shader,
-            fragment_shader,
+            shaders: vec![quad],
             pipelines: HashMap::new(),
             downscale_filter: TextureFilter::Linear,
             upscale_filter: TextureFilter::Linear,
@@ -640,18 +657,45 @@ impl VulkanRenderer {
         &self.dev.raw
     }
 
-    pub(super) fn pipeline(&mut self, format: vk::Format) -> Result<vk::Pipeline, VulkanError> {
-        if let Some(pipeline) = self.pipelines.get(&format) {
+    /// Registers a pipeline built from SPIR-V words.
+    ///
+    /// Shaders share the renderer's interface: descriptor set 0 is the bindless texture array
+    /// (binding 0) with its samplers (binding 1), and the push constants are two projection rows
+    /// (`vec4 proj_x, proj_y`) followed by the address of the instance array of the draw. Each
+    /// quad is a 4-vertex triangle strip indexed by `gl_InstanceIndex` into that array.
+    pub fn create_pipeline(
+        &mut self,
+        vertex: &[u32],
+        fragment: &[u32],
+        blend: bool,
+    ) -> Result<VulkanPipeline, VulkanError> {
+        let module = |code: &[u32]| unsafe {
+            self.dev
+                .raw
+                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(code), None)
+        };
+        let pair = ShaderPair {
+            vertex: module(vertex)?,
+            fragment: module(fragment)?,
+            blend,
+        };
+        self.shaders.push(pair);
+        Ok(VulkanPipeline(self.shaders.len() - 1))
+    }
+
+    pub(super) fn pipeline(&mut self, id: VulkanPipeline, format: vk::Format) -> Result<vk::Pipeline, VulkanError> {
+        if let Some(pipeline) = self.pipelines.get(&(id, format)) {
             return Ok(*pipeline);
         }
+        let shader = &self.shaders[id.0];
         let stages = [
             vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::VERTEX)
-                .module(self.vertex_shader)
+                .module(shader.vertex)
                 .name(c"main"),
             vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::FRAGMENT)
-                .module(self.fragment_shader)
+                .module(shader.fragment)
                 .name(c"main"),
         ];
         let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
@@ -668,7 +712,7 @@ impl VulkanRenderer {
             vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
         // Premultiplied blending everywhere: on the tile-based GPU blending happens in tile memory.
         let attachments = [vk::PipelineColorBlendAttachmentState::default()
-            .blend_enable(true)
+            .blend_enable(shader.blend)
             .src_color_blend_factor(vk::BlendFactor::ONE)
             .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
             .color_blend_op(vk::BlendOp::ADD)
@@ -698,7 +742,7 @@ impl VulkanRenderer {
                 .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
         }
         .map_err(|(_, err)| err)?[0];
-        self.pipelines.insert(format, pipeline);
+        self.pipelines.insert((id, format), pipeline);
         Ok(pipeline)
     }
 
@@ -733,8 +777,7 @@ impl VulkanRenderer {
     }
 
     /// A mapped instance buffer holding at least `len` instances.
-    fn host_buffer(&mut self, len: usize) -> Result<HostBuffer, VulkanError> {
-        let bytes = len * std::mem::size_of::<Instance>();
+    fn host_buffer(&mut self, bytes: usize) -> Result<HostBuffer, VulkanError> {
         if let Some(index) = self.free_buffers.iter().position(|buffer| buffer.capacity >= bytes) {
             return Ok(self.free_buffers.swap_remove(index));
         }
@@ -1441,8 +1484,10 @@ impl Drop for VulkanRenderer {
             for pipeline in self.pipelines.values() {
                 raw.destroy_pipeline(*pipeline, None);
             }
-            raw.destroy_shader_module(self.vertex_shader, None);
-            raw.destroy_shader_module(self.fragment_shader, None);
+            for shader in &self.shaders {
+                raw.destroy_shader_module(shader.vertex, None);
+                raw.destroy_shader_module(shader.fragment, None);
+            }
             raw.destroy_pipeline_layout(self.pipeline_layout, None);
             for semaphore in self.free_wait_semaphores.drain(..).chain(self.free_export_semaphores.drain(..)) {
                 raw.destroy_semaphore(semaphore, None);
