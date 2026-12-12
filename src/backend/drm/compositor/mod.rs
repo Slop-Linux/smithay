@@ -155,7 +155,7 @@ use crate::{
             Allocator, Buffer, Slot, Swapchain,
             dmabuf::{AsDmabuf, Dmabuf},
             format::{get_opaque, has_alpha},
-            gbm::{GbmAllocator, GbmBuffer, GbmBufferFlags, GbmDevice},
+            dumb::{DumbAllocator, DumbBuffer},
         },
         drm::{DrmError, PlaneDamageClips, plane_has_property},
         renderer::{
@@ -177,7 +177,8 @@ use crate::{
 use super::{
     DrmSurface, Framebuffer, PlaneClaim, PlaneInfo, Planes,
     error::AccessError,
-    exporter::{ExportBuffer, ExportFramebuffer, gbm::GbmFramebufferExporter, gbm::NodeFilter},
+    dumb::DumbFramebuffer,
+    exporter::{ExportBuffer, ExportFramebuffer},
     surface::VrrSupport,
 };
 
@@ -210,7 +211,7 @@ impl RenderElementState {
 enum ScanoutBuffer<B: Buffer> {
     Wayland(crate::backend::renderer::utils::Buffer),
     Swapchain(Arc<Slot<B>>),
-    Cursor(Arc<GbmBuffer>),
+    Cursor(Arc<DumbBuffer>),
 }
 
 impl<B: Buffer> Clone for ScanoutBuffer<B> {
@@ -251,7 +252,7 @@ impl<B: Buffer> ScanoutBuffer<B> {
 
 enum DrmFramebuffer<F: Framebuffer> {
     Exporter(F),
-    Gbm(super::gbm::GbmFramebuffer),
+    Dumb(DumbFramebuffer),
 }
 
 impl<F> AsRef<framebuffer::Handle> for DrmFramebuffer<F>
@@ -262,7 +263,7 @@ where
     fn as_ref(&self) -> &framebuffer::Handle {
         match self {
             DrmFramebuffer::Exporter(e) => e.as_ref(),
-            DrmFramebuffer::Gbm(g) => g.as_ref(),
+            DrmFramebuffer::Dumb(g) => g.as_ref(),
         }
     }
 }
@@ -275,7 +276,7 @@ where
     fn format(&self) -> drm_fourcc::DrmFormat {
         match self {
             DrmFramebuffer::Exporter(e) => e.format(),
-            DrmFramebuffer::Gbm(g) => g.format(),
+            DrmFramebuffer::Dumb(g) => g.format(),
         }
     }
 }
@@ -287,7 +288,7 @@ where
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Exporter(arg0) => f.debug_tuple("Exporter").field(arg0).finish(),
-            Self::Gbm(arg0) => f.debug_tuple("Gbm").field(arg0).finish(),
+            Self::Dumb(arg0) => f.debug_tuple("Dumb").field(arg0).finish(),
         }
     }
 }
@@ -843,9 +844,8 @@ pub(crate) type RenderFrameErrorType<A, F, R> = RenderFrameError<
 >;
 
 #[derive(Debug)]
-struct CursorState<G: AsFd + 'static> {
-    allocator: GbmAllocator<G>,
-    framebuffer_exporter: GbmFramebufferExporter<G>,
+struct CursorState {
+    allocator: DumbAllocator,
     previous_output_transform: Option<Transform>,
     previous_output_scale: Option<Scale<f64>>,
     #[cfg(feature = "renderer_pixman")]
@@ -1045,12 +1045,11 @@ bitflags::bitflags! {
 ///
 /// see the [`module docs`](crate::backend::drm::compositor) for more information
 #[derive(Debug)]
-pub struct DrmCompositor<A, F, U, G>
+pub struct DrmCompositor<A, F, U>
 where
     A: Allocator,
     F: ExportFramebuffer<A::Buffer>,
     <F as ExportFramebuffer<A::Buffer>>::Framebuffer: std::fmt::Debug + Send + Sync + 'static,
-    G: AsFd + 'static,
 {
     output_mode_source: OutputModeSource,
     surface: Arc<DrmSurface>,
@@ -1074,7 +1073,7 @@ where
     swapchain: Swapchain<A>,
 
     cursor_size: Size<i32, Physical>,
-    cursor_state: Option<CursorState<G>>,
+    cursor_state: Option<CursorState>,
 
     element_states: IndexMap<Id, ElementState<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>>,
     previous_element_states: IndexMap<Id, ElementState<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>>,
@@ -1085,7 +1084,7 @@ where
     span: tracing::Span,
 }
 
-impl<A, F, U, G> DrmCompositor<A, F, U, G>
+impl<A, F, U> DrmCompositor<A, F, U>
 where
     A: Allocator,
     <A as Allocator>::Error: std::error::Error + Send + Sync,
@@ -1094,7 +1093,6 @@ where
     F: ExportFramebuffer<A::Buffer>,
     <F as ExportFramebuffer<A::Buffer>>::Framebuffer: std::fmt::Debug + Send + Sync + 'static,
     <F as ExportFramebuffer<A::Buffer>>::Error: std::error::Error + Send + Sync,
-    G: AsFd + Clone,
 {
     /// Initialize a new [`DrmCompositor`].
     ///
@@ -1113,7 +1111,7 @@ where
     /// - `framebuffer_exporter` is used to create drm framebuffers for the swapchain buffers (and if possible
     ///                          for element buffers) for scan-out
     /// - `cursor_size` as reported by the drm device, used for creating buffer for the cursor plane
-    /// - `gbm` device used for creating buffers for the cursor plane, `None` will disable the cursor plane
+    /// - `cursor_plane`: whether to use the cursor plane, with dumb buffers
     #[allow(clippy::too_many_arguments)]
     #[instrument(skip_all)]
     pub fn new(
@@ -1125,7 +1123,7 @@ where
         color_formats: impl IntoIterator<Item = DrmFourcc>,
         renderer_formats: impl IntoIterator<Item = DrmFormat>,
         cursor_size: Size<u32, BufferCoords>,
-        gbm: Option<GbmDevice<G>>,
+        cursor_plane: bool,
     ) -> FrameResult<Self, A, F> {
         let signaled_fence = match surface.create_syncobj(true) {
             Ok(signaled_syncobj) => match surface.syncobj_to_fd(signaled_syncobj, true) {
@@ -1217,7 +1215,7 @@ where
                 format,
             ) {
                 Ok((swapchain, is_opaque)) => {
-                    let cursor_state = gbm.map(|gbm| {
+                    let cursor_state = cursor_plane.then(|| {
                         #[cfg(feature = "renderer_pixman")]
                         let pixman_renderer = match PixmanRenderer::new() {
                             Ok(pixman_renderer) => Some(pixman_renderer),
@@ -1227,12 +1225,8 @@ where
                             }
                         };
 
-                        let cursor_allocator =
-                            GbmAllocator::new(gbm.clone(), GbmBufferFlags::CURSOR | GbmBufferFlags::WRITE);
-                        let framebuffer_exporter = GbmFramebufferExporter::new(gbm.clone(), NodeFilter::None);
                         CursorState {
-                            allocator: cursor_allocator,
-                            framebuffer_exporter,
+                            allocator: DumbAllocator::new(surface.device_fd().clone()),
                             previous_output_scale: None,
                             previous_output_transform: None,
                             #[cfg(feature = "renderer_pixman")]
@@ -1299,7 +1293,7 @@ where
     /// - `code` is the fixed format to initialize the framebuffer with
     /// - `modifiers` is the set of modifiers allowed, when allocating buffers with the specified color format
     /// - `cursor_size` as reported by the drm device, used for creating buffer for the cursor plane
-    /// - `gbm` device used for creating buffers for the cursor plane, `None` will disable the cursor plane
+    /// - `cursor_plane`: whether to use the cursor plane, with dumb buffers
     #[allow(clippy::too_many_arguments)]
     pub fn with_format(
         output_mode_source: impl Into<OutputModeSource> + Debug,
@@ -1310,7 +1304,7 @@ where
         code: DrmFourcc,
         modifiers: impl IntoIterator<Item = DrmModifier>,
         cursor_size: Size<u32, BufferCoords>,
-        gbm: Option<GbmDevice<G>>,
+        cursor_plane: bool,
     ) -> FrameResult<Self, A, F> {
         let signaled_fence = match surface.create_syncobj(true) {
             Ok(signaled_syncobj) => match surface.syncobj_to_fd(signaled_syncobj, true) {
@@ -1399,7 +1393,7 @@ where
         )
         .map_err(|(_, err)| err)?;
 
-        let cursor_state = gbm.map(|gbm| {
+        let cursor_state = cursor_plane.then(|| {
             #[cfg(feature = "renderer_pixman")]
             let pixman_renderer = match PixmanRenderer::new() {
                 Ok(pixman_renderer) => Some(pixman_renderer),
@@ -1409,12 +1403,8 @@ where
                 }
             };
 
-            let cursor_allocator =
-                GbmAllocator::new(gbm.clone(), GbmBufferFlags::CURSOR | GbmBufferFlags::WRITE);
-            let framebuffer_exporter = GbmFramebufferExporter::new(gbm.clone(), NodeFilter::None);
             CursorState {
-                allocator: cursor_allocator,
-                framebuffer_exporter,
+                            allocator: DumbAllocator::new(surface.device_fd().clone()),
                 previous_output_scale: None,
                 previous_output_transform: None,
                 #[cfg(feature = "renderer_pixman")]
@@ -3234,7 +3224,8 @@ where
         };
 
         // if we fail to export a framebuffer for our buffer we can skip the rest
-        let framebuffer = match cursor_state.framebuffer_exporter.add_framebuffer(
+        let framebuffer = match ExportFramebuffer::<DumbBuffer>::add_framebuffer(
+            self.surface.device_fd(),
             self.surface.device_fd(),
             ExportBuffer::Allocator(&cursor_buffer),
             false,
@@ -3263,7 +3254,6 @@ where
             renderer,
             element,
             element_size,
-            cursor_plane_size,
             output_transform,
             &mut cursor_buffer,
         ) {
@@ -3276,7 +3266,6 @@ where
             renderer,
             element,
             element_size,
-            cursor_plane_size,
             output_transform,
             &mut cursor_buffer,
         ) {
@@ -3324,21 +3313,18 @@ where
                 }
             }?;
 
+            let (buffer_w, buffer_h) = (cursor_buffer_size.w as usize, cursor_buffer_size.h as usize);
             let ret = cursor_buffer
-                .map_mut::<_, Result<_, PixmanError>>(
-                    0,
-                    0,
-                    cursor_buffer_size.w as u32,
-                    cursor_buffer_size.h as u32,
-                    |mbo| {
+                .map_mut::<Result<_, PixmanError>>(
+                    |mbo, stride| {
                         let plane_pixman_format = pixman::FormatCode::try_from(DrmFourcc::Argb8888).unwrap();
                         let mut cursor_dst = unsafe {
                             pixman::Image::from_raw_mut(
                                 plane_pixman_format,
-                                mbo.width() as usize,
-                                mbo.height() as usize,
-                                mbo.buffer_mut().as_mut_ptr() as *mut u32,
-                                mbo.stride() as usize,
+                                buffer_w,
+                                buffer_h,
+                                mbo.as_mut_ptr() as *mut u32,
+                                stride as usize,
                                 false,
                             )
                         }
@@ -3362,7 +3348,7 @@ where
                         Ok(())
                     },
                 )
-                .expect("Lost track of cursor device");
+                .unwrap_or(Err(PixmanError::ImportFailed));
 
             if let Err(err) = ret {
                 debug!("{err}");
@@ -3383,7 +3369,7 @@ where
             },
             buffer: DrmScanoutBuffer {
                 buffer: ScanoutBuffer::Cursor(Arc::new(cursor_buffer)),
-                fb: CachedDrmFramebuffer::new(DrmFramebuffer::Gbm(framebuffer)),
+                fb: CachedDrmFramebuffer::new(DrmFramebuffer::Dumb(framebuffer)),
             },
             damage_clips: None,
             plane_claim,
@@ -4222,9 +4208,8 @@ fn copy_element_to_cursor_bo<R, E>(
     renderer: &mut R,
     element: &E,
     element_size: Size<i32, Physical>,
-    cursor_size: Size<i32, Physical>,
     output_transform: Transform,
-    bo: &mut GbmBuffer,
+    bo: &mut DumbBuffer,
 ) -> bool
 where
     R: Renderer,
@@ -4248,26 +4233,16 @@ where
     }
 
     let bo_format = bo.format().code;
-    let bo_stride = bo.stride();
 
-    let mut copy_to_bo = |src, src_stride, src_height| {
-        if src_stride == bo_stride as i32 {
-            bo.write(src).is_ok()
-        } else {
-            let res = bo.map_mut(0, 0, cursor_size.w as u32, cursor_size.h as u32, |mbo| {
-                let dst = mbo.buffer_mut();
-                for row in 0..src_height {
-                    let src_row_start = (row * src_stride) as usize;
-                    let src_row_end = src_row_start + src_stride as usize;
-                    let src_row = &src[src_row_start..src_row_end];
-                    let dst_row_start = (row * bo_stride as i32) as usize;
-                    let dst_row_end = dst_row_start + src_stride as usize;
-                    let dst_row = &mut dst[dst_row_start..dst_row_end];
-                    dst_row.copy_from_slice(src_row);
-                }
-            });
-            res.is_ok()
-        }
+    let mut copy_to_bo = |src: &[u8], src_stride: i32, src_height: i32| {
+        bo.map_mut(|dst, bo_stride| {
+            for row in 0..src_height {
+                let src_row = &src[(row * src_stride) as usize..][..src_stride as usize];
+                let dst_row = &mut dst[(row * bo_stride as i32) as usize..][..src_stride as usize];
+                dst_row.copy_from_slice(src_row);
+            }
+        })
+        .is_ok()
     };
 
     match underlying_storage {
@@ -4454,16 +4429,3 @@ fn nvidia_drm_version() -> Option<(u32, u32, u32)> {
     Some((major, minor, patch))
 }
 
-#[test]
-fn drm_compositor_is_send() {
-    use std::marker::PhantomData;
-
-    use crate::backend::drm::DrmDeviceFd;
-
-    fn is_send<T: Send>() {
-        let _ = PhantomData::<T>;
-    }
-
-    is_send::<DrmCompositor<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, (), DrmDeviceFd>>(
-    );
-}

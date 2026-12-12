@@ -99,6 +99,13 @@ impl DumbBuffer {
     pub fn handle(&self) -> &Handle {
         &self.handle
     }
+
+    /// Maps the buffer and calls `f` with its memory and row stride.
+    pub fn map_mut<T>(&mut self, f: impl FnOnce(&mut [u8], u32) -> T) -> io::Result<T> {
+        let stride = self.handle.pitch();
+        let mut mapping = self.fd.map_dumb_buffer(&mut self.handle)?;
+        Ok(f(mapping.as_mut(), stride))
+    }
 }
 
 impl AsDmabuf for DumbBuffer {

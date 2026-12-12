@@ -70,7 +70,7 @@
 //! to allocate buffers for use in X11 or Wayland. If you need to do mode setting, you should use
 //! [`DrmDevice`] instead.
 
-#[cfg(all(feature = "wayland_frontend", feature = "backend_gbm"))]
+#[cfg(feature = "wayland_frontend")]
 pub mod compositor;
 pub(crate) mod device;
 #[cfg(feature = "backend_drm")]
@@ -79,9 +79,6 @@ mod error;
 pub mod exporter;
 #[cfg(feature = "backend_gbm")]
 pub mod gbm;
-#[cfg(all(feature = "wayland_frontend", feature = "backend_gbm"))]
-pub mod output;
-
 mod surface;
 
 use std::sync::Once;
@@ -408,7 +405,6 @@ fn plane_formats(dev: &(impl ControlDevice + DevPath), plane: plane::Handle) -> 
     Ok(FormatSet::from_formats(formats))
 }
 
-#[cfg(feature = "backend_gbm")]
 fn plane_has_property(
     dev: &(impl drm::control::Device + DevPath),
     plane: plane::Handle,
