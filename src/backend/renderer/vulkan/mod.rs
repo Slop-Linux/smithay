@@ -487,6 +487,7 @@ pub struct VulkanRenderer {
     scratch_images: Vec<Arc<ImageInner>>,
 
     context_id: ContextId<VulkanTexture>,
+    user_data: crate::utils::user_data::UserDataMap,
 }
 
 impl fmt::Debug for VulkanRenderer {
@@ -644,7 +645,19 @@ impl VulkanRenderer {
             scratch_instances: Vec::new(),
             scratch_images: Vec::new(),
             context_id: ContextId::new(),
+            user_data: crate::utils::user_data::UserDataMap::new(),
         })
+    }
+
+    /// Whether the device was lost (checked after a failed submission).
+    pub fn is_device_lost(&self) -> bool {
+        let result = unsafe { self.dev.raw.device_wait_idle() };
+        result == Err(vk::Result::ERROR_DEVICE_LOST)
+    }
+
+    /// Data attached to this renderer by its user.
+    pub fn user_data(&self) -> &crate::utils::user_data::UserDataMap {
+        &self.user_data
     }
 
     /// The physical device of the renderer.

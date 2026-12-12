@@ -286,6 +286,11 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         self.projection
     }
 
+    /// Debug flags of the renderer.
+    pub fn debug_flags(&self) -> DebugFlags {
+        self.renderer.debug_flags
+    }
+
     /// The renderer of this frame.
     pub fn renderer_mut(&mut self) -> &mut VulkanRenderer {
         self.renderer
