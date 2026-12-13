@@ -457,7 +457,9 @@ struct Submission {
     #[allow(dead_code)]
     images: Vec<Arc<ImageInner>>,
     buffer: Option<HostBuffer>,
-    readback: Option<(vk::Buffer, vk::DeviceMemory)>,
+    /// Kept alive until the GPU has written it.
+    #[allow(dead_code)]
+    readback: Option<Arc<Readback>>,
 }
 
 #[derive(Debug, Default)]
@@ -857,12 +859,6 @@ impl VulkanRenderer {
             self.free_wait_semaphores.extend(submission.wait_semaphores);
             self.free_export_semaphores.push(submission.export_semaphore);
             self.free_buffers.extend(submission.buffer);
-            if let Some((buffer, memory)) = submission.readback {
-                unsafe {
-                    self.dev.raw.destroy_buffer(buffer, None);
-                    self.dev.raw.free_memory(memory, None);
-                }
-            }
         }
         self.dmabuf_textures.retain(|weak, _| !weak.is_gone());
         self.dmabuf_targets.retain(|weak, _| !weak.is_gone());
@@ -956,7 +952,7 @@ impl VulkanRenderer {
         images: Vec<Arc<ImageInner>>,
         waits: Vec<OwnedFd>,
         buffer: Option<HostBuffer>,
-        readback: Option<(vk::Buffer, vk::DeviceMemory)>,
+        readback: Option<Arc<Readback>>,
     ) -> Result<VulkanFence, VulkanError> {
         let mut wait_semaphores = Vec::with_capacity(waits.len());
         let mut wait_infos = Vec::with_capacity(waits.len());
@@ -1352,6 +1348,14 @@ impl VulkanRenderer {
             )
         }?;
         unsafe { raw.bind_buffer_memory(buffer, memory, 0) }?;
+        let ptr = unsafe { raw.map_memory(memory, 0, len, vk::MemoryMapFlags::empty()) }? as *const u8;
+        let readback = Arc::new(Readback {
+            dev: self.dev.clone(),
+            buffer,
+            memory,
+            ptr,
+            len: len as usize,
+        });
 
         let mut images = vec![image.clone()];
         let (source, offset) = if format == image.format {
@@ -1436,24 +1440,13 @@ impl VulkanRenderer {
         }
         self.record_release(command_buffer, &images);
         unsafe { raw.end_command_buffer(command_buffer) }?;
-        let _fence = self.submit(command_buffer, images, Vec::new(), None, None)?;
-        self.wait_timeline(self.timeline_value)?;
-
-        let data = unsafe {
-            let ptr = raw.map_memory(memory, 0, len, vk::MemoryMapFlags::empty())?;
-            let range = [vk::MappedMemoryRange::default()
-                .memory(memory)
-                .size(vk::WHOLE_SIZE)];
-            raw.invalidate_mapped_memory_ranges(&range)?;
-            let data = std::slice::from_raw_parts(ptr as *const u8, len as usize).to_vec();
-            raw.unmap_memory(memory);
-            raw.destroy_buffer(buffer, None);
-            raw.free_memory(memory, None);
-            data
-        };
-        self.retire()?;
+        let fence = self.submit(command_buffer, images, Vec::new(), None, Some(readback.clone()))?;
+        let _ = self.retire();
         Ok(VulkanMapping {
-            data,
+            readback,
+            value: self.timeline_value,
+            timeline: self.timeline,
+            fence,
             size: region.size,
             fourcc,
         })
@@ -1695,12 +1688,71 @@ fn query_dmabuf_formats(dev: &Device) -> DmabufFormats {
     formats
 }
 
-/// Host copy of an image region, see [`ExportMem`].
+/// A host-visible buffer a readback copies into, mapped for its lifetime.
+#[derive(Debug)]
+pub(super) struct Readback {
+    dev: Arc<Device>,
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    ptr: *const u8,
+    len: usize,
+}
+
+// The mapping is only read after the GPU signals the copy done.
+unsafe impl Send for Readback {}
+unsafe impl Sync for Readback {}
+
+impl Drop for Readback {
+    fn drop(&mut self) {
+        unsafe {
+            self.dev.raw.unmap_memory(self.memory);
+            self.dev.raw.destroy_buffer(self.buffer, None);
+            self.dev.raw.free_memory(self.memory, None);
+        }
+    }
+}
+
+/// Host copy of an image region, see [`ExportMem`]: the copy is submitted, not waited for.
+/// [`VulkanMapping::fence`] signals when it is done, and mapping it waits only until then, so
+/// a caller can poll the fence in its event loop and map without blocking.
 #[derive(Debug)]
 pub struct VulkanMapping {
-    data: Vec<u8>,
+    readback: Arc<Readback>,
+    value: u64,
+    timeline: vk::Semaphore,
+    fence: VulkanFence,
     size: Size<i32, BufferCoord>,
     fourcc: Fourcc,
+}
+
+impl VulkanMapping {
+    /// The sync_file of the copy; None if it was already done when submitted.
+    pub fn fence(&self) -> Option<OwnedFd> {
+        self.fence.export()
+    }
+
+    /// Whether the copy is done, without waiting.
+    pub fn is_ready(&self) -> bool {
+        self.fence.is_signaled()
+    }
+
+    /// The copied bytes, waiting for the copy if it is not done.
+    pub fn bytes(&self) -> Result<&[u8], VulkanError> {
+        let dev = &self.readback.dev;
+        let semaphores = [self.timeline];
+        let values = [self.value];
+        unsafe {
+            dev.raw.wait_semaphores(
+                &vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values),
+                u64::MAX,
+            )?;
+            let range = [vk::MappedMemoryRange::default()
+                .memory(self.readback.memory)
+                .size(vk::WHOLE_SIZE)];
+            dev.raw.invalidate_mapped_memory_ranges(&range)?;
+            Ok(std::slice::from_raw_parts(self.readback.ptr, self.readback.len))
+        }
+    }
 }
 
 impl Texture for VulkanMapping {
@@ -1975,7 +2027,7 @@ impl ExportMem for VulkanRenderer {
     }
 
     fn map_texture<'a>(&mut self, texture_mapping: &'a VulkanMapping) -> Result<&'a [u8], VulkanError> {
-        Ok(&texture_mapping.data)
+        texture_mapping.bytes()
     }
 }
 
