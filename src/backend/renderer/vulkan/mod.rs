@@ -457,9 +457,27 @@ struct Submission {
     #[allow(dead_code)]
     images: Vec<Arc<ImageInner>>,
     buffer: Option<HostBuffer>,
-    /// Kept alive until the GPU has written it.
+    /// Readback and staging buffers, kept alive until the GPU is done with them.
     #[allow(dead_code)]
-    readback: Option<Arc<Readback>>,
+    buffers: Vec<Arc<Readback>>,
+}
+
+/// Region copies larger than this, or into an image the GPU still uses, go through a staging
+/// buffer and the GPU: host image copies tile on the CPU at about 0.6-1.6 GB/s (a 1220x1196
+/// foot window took 10 ms on M4), a memcpy into a staging buffer at memory speed.
+const HOST_COPY_MAX_PIXELS: usize = 128 * 128;
+
+/// A staging buffer copied into an image at the start of the next submission.
+struct PendingUpload {
+    image: Arc<ImageInner>,
+    staging: Arc<Readback>,
+    copy: vk::BufferImageCopy2<'static>,
+}
+
+impl fmt::Debug for PendingUpload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingUpload").field("image", &self.image).finish()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -477,6 +495,7 @@ pub struct VulkanRenderer {
     free_wait_semaphores: Vec<vk::Semaphore>,
     free_export_semaphores: Vec<vk::Semaphore>,
     free_buffers: Vec<HostBuffer>,
+    pending_uploads: Vec<PendingUpload>,
     timeline: vk::Semaphore,
     timeline_value: u64,
     submissions: VecDeque<Submission>,
@@ -641,6 +660,7 @@ impl VulkanRenderer {
             free_wait_semaphores: Vec::new(),
             free_export_semaphores: Vec::new(),
             free_buffers: Vec::new(),
+            pending_uploads: Vec::new(),
             timeline,
             timeline_value: 0,
             submissions: VecDeque::new(),
@@ -865,21 +885,6 @@ impl VulkanRenderer {
         Ok(())
     }
 
-    fn wait_timeline(&self, value: u64) -> Result<(), VulkanError> {
-        if value == 0 {
-            return Ok(());
-        }
-        let semaphores = [self.timeline];
-        let values = [value];
-        unsafe {
-            self.dev.raw.wait_semaphores(
-                &vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values),
-                u64::MAX,
-            )
-        }?;
-        Ok(())
-    }
-
     /// Orders the command buffer after previous submissions and acquires the foreign images.
     fn record_acquire(&self, command_buffer: vk::CommandBuffer, images: &[Arc<ImageInner>]) {
         let memory_barriers = [vk::MemoryBarrier2::default()
@@ -952,7 +957,7 @@ impl VulkanRenderer {
         images: Vec<Arc<ImageInner>>,
         waits: Vec<OwnedFd>,
         buffer: Option<HostBuffer>,
-        readback: Option<Arc<Readback>>,
+        buffers: Vec<Arc<Readback>>,
     ) -> Result<VulkanFence, VulkanError> {
         let mut wait_semaphores = Vec::with_capacity(waits.len());
         let mut wait_infos = Vec::with_capacity(waits.len());
@@ -1033,7 +1038,7 @@ impl VulkanRenderer {
             export_semaphore,
             images,
             buffer,
-            readback,
+            buffers,
         });
         Ok(fence)
     }
@@ -1046,7 +1051,10 @@ impl VulkanRenderer {
     ) -> Result<Arc<ImageInner>, VulkanError> {
         let (format, opaque, _) = format_info(fourcc)?;
         let raw = &self.dev.raw;
-        let usage = usage | vk::ImageUsageFlags::HOST_TRANSFER_EXT | vk::ImageUsageFlags::SAMPLED;
+        let usage = usage
+            | vk::ImageUsageFlags::HOST_TRANSFER_EXT
+            | vk::ImageUsageFlags::SAMPLED
+            | vk::ImageUsageFlags::TRANSFER_DST;
         let image = unsafe {
             raw.create_image(
                 &vk::ImageCreateInfo::default()
@@ -1367,6 +1375,8 @@ impl VulkanRenderer {
         };
         let command_buffer = self.command_buffer()?;
         self.record_acquire(command_buffer, &images);
+        let mut buffers = vec![readback.clone()];
+        self.record_uploads(command_buffer, &mut images, &mut buffers);
         unsafe {
             if source != image.image {
                 let regions = [vk::ImageBlit2::default()
@@ -1440,7 +1450,7 @@ impl VulkanRenderer {
         }
         self.record_release(command_buffer, &images);
         unsafe { raw.end_command_buffer(command_buffer) }?;
-        let fence = self.submit(command_buffer, images, Vec::new(), None, Some(readback.clone()))?;
+        let fence = self.submit(command_buffer, images, Vec::new(), None, buffers)?;
         let _ = self.retire();
         Ok(VulkanMapping {
             readback,
@@ -1454,15 +1464,47 @@ impl VulkanRenderer {
 
     /// Host copy of `region` from `data` (rows of `row_length` texels) into `image`.
     fn upload(
-        &self,
-        image: &ImageInner,
+        &mut self,
+        image: &Arc<ImageInner>,
         data: *const u8,
         row_length: u32,
         region: Rectangle<i32, BufferCoord>,
     ) -> Result<(), VulkanError> {
-        self.wait_timeline(image.last_use.load(Ordering::Acquire))?;
         let (_, _, bpp) = format_info(image.fourcc)?;
-        let offset = (region.loc.y as usize * row_length as usize + region.loc.x as usize) * bpp as usize;
+        let bpp = bpp as usize;
+        let offset = (region.loc.y as usize * row_length as usize + region.loc.x as usize) * bpp;
+        let completed = unsafe { self.dev.raw.get_semaphore_counter_value(self.timeline) }?;
+        let pixels = region.size.w as usize * region.size.h as usize;
+        if pixels > HOST_COPY_MAX_PIXELS || image.last_use.load(Ordering::Acquire) > completed {
+            let row = region.size.w as usize * bpp;
+            let staging = self.staging_buffer(row * region.size.h as usize)?;
+            for y in 0..region.size.h as usize {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        data.add(offset + y * row_length as usize * bpp),
+                        (staging.ptr as *mut u8).add(y * row),
+                        row,
+                    )
+                };
+            }
+            self.pending_uploads.push(PendingUpload {
+                image: image.clone(),
+                staging,
+                copy: vk::BufferImageCopy2::default()
+                    .image_subresource(COLOR_LAYERS)
+                    .image_offset(vk::Offset3D {
+                        x: region.loc.x,
+                        y: region.loc.y,
+                        z: 0,
+                    })
+                    .image_extent(vk::Extent3D {
+                        width: region.size.w as u32,
+                        height: region.size.h as u32,
+                        depth: 1,
+                    }),
+            });
+            return Ok(());
+        }
         let regions = [vk::MemoryToImageCopyEXT::default()
             .host_pointer(unsafe { data.add(offset) } as *const c_void)
             .memory_row_length(row_length)
@@ -1486,6 +1528,78 @@ impl VulkanRenderer {
             )
         }?;
         Ok(())
+    }
+
+    /// A mapped host buffer to copy from.
+    fn staging_buffer(&self, len: usize) -> Result<Arc<Readback>, VulkanError> {
+        let raw = &self.dev.raw;
+        let buffer = unsafe {
+            raw.create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(len as u64)
+                    .usage(vk::BufferUsageFlags::TRANSFER_SRC)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                None,
+            )
+        }?;
+        let requirements = unsafe { raw.get_buffer_memory_requirements(buffer) };
+        let memory_type = self.dev.memory_type(
+            requirements.memory_type_bits,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )?;
+        let memory = unsafe {
+            raw.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(requirements.size)
+                    .memory_type_index(memory_type),
+                None,
+            )
+        }?;
+        unsafe { raw.bind_buffer_memory(buffer, memory, 0) }?;
+        let ptr = unsafe { raw.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }? as *const u8;
+        Ok(Arc::new(Readback {
+            dev: self.dev.clone(),
+            buffer,
+            memory,
+            ptr,
+            len,
+        }))
+    }
+
+    /// Records the pending staging copies at the start of a submission, ordered after the
+    /// GPU's earlier use of their images by the submission order and the acquire barrier, and
+    /// before this submission's use by a barrier.
+    pub(super) fn record_uploads(
+        &mut self,
+        command_buffer: vk::CommandBuffer,
+        images: &mut Vec<Arc<ImageInner>>,
+        buffers: &mut Vec<Arc<Readback>>,
+    ) {
+        if self.pending_uploads.is_empty() {
+            return;
+        }
+        let raw = &self.dev.raw;
+        for upload in self.pending_uploads.drain(..) {
+            let regions = [upload.copy];
+            unsafe {
+                raw.cmd_copy_buffer_to_image2(
+                    command_buffer,
+                    &vk::CopyBufferToImageInfo2::default()
+                        .src_buffer(upload.staging.buffer)
+                        .dst_image(upload.image.image)
+                        .dst_image_layout(vk::ImageLayout::GENERAL)
+                        .regions(&regions),
+                )
+            };
+            images.push(upload.image);
+            buffers.push(upload.staging);
+        }
+        let barrier = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::COPY)
+            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+        unsafe { raw.cmd_pipeline_barrier2(command_buffer, &vk::DependencyInfo::default().memory_barriers(&barrier)) };
     }
 }
 

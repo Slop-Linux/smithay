@@ -325,6 +325,8 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         images.sort_unstable_by_key(|image| Arc::as_ptr(image));
         images.dedup_by(|a, b| Arc::ptr_eq(a, b));
         renderer.record_acquire(command_buffer, &images);
+        let mut buffers = Vec::new();
+        renderer.record_uploads(command_buffer, &mut images, &mut buffers);
         unsafe {
             raw.cmd_bind_descriptor_sets(
                 command_buffer,
@@ -456,7 +458,7 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         unsafe { raw.end_command_buffer(command_buffer) }?;
 
         let waits = mem::take(&mut self.waits);
-        let fence = renderer.submit(command_buffer, images, waits, buffer, None)?;
+        let fence = renderer.submit(command_buffer, images, waits, buffer, buffers)?;
         if let Some(dmabuf) = self.target.dmabuf {
             attach_write_fence(dmabuf, &fence);
         }
