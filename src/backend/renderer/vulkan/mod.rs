@@ -19,7 +19,7 @@ use std::{
     ptr::NonNull,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex,
+        mpsc, Arc, Mutex,
     },
 };
 
@@ -175,7 +175,39 @@ pub(super) struct Bindless {
     layout: vk::DescriptorSetLayout,
     set: vk::DescriptorSet,
     samplers: [vk::Sampler; 4],
-    free: Mutex<(Vec<u32>, u32)>,
+    free: Arc<Mutex<(Vec<u32>, u32)>>,
+}
+
+/// An image's handles, destroyed on the reaper thread.
+struct Reap {
+    views: [Option<vk::ImageView>; 2],
+    image: vk::Image,
+    memory: Vec<vk::DeviceMemory>,
+    slot: u32,
+}
+
+/// Destroys images off the render thread: freeing an imported dmabuf's memory took 0.5-0.9 ms
+/// on M4 (a vkcube resize retires four swapchain images in one frame).
+fn spawn_reaper(raw: ash::Device, free: Arc<Mutex<(Vec<u32>, u32)>>) -> (mpsc::Sender<Reap>, std::thread::JoinHandle<()>) {
+    let (sender, receiver) = mpsc::channel::<Reap>();
+    let thread = std::thread::Builder::new()
+        .name("vulkan-reaper".into())
+        .spawn(move || {
+            for reap in receiver {
+                unsafe {
+                    for view in reap.views.into_iter().flatten() {
+                        raw.destroy_image_view(view, None);
+                    }
+                    raw.destroy_image(reap.image, None);
+                    for memory in reap.memory {
+                        raw.free_memory(memory, None);
+                    }
+                }
+                free.lock().unwrap().0.push(reap.slot);
+            }
+        })
+        .expect("spawning the Vulkan reaper thread");
+    (sender, thread)
 }
 
 pub(super) struct Device {
@@ -188,6 +220,7 @@ pub(super) struct Device {
     external_semaphore_fd: khr::external_semaphore_fd::Device,
     host_image_copy: ext::host_image_copy::Device,
     bindless: Bindless,
+    reaper: Mutex<Option<(mpsc::Sender<Reap>, std::thread::JoinHandle<()>)>>,
 }
 
 impl fmt::Debug for Device {
@@ -201,6 +234,10 @@ impl fmt::Debug for Device {
 
 impl Drop for Device {
     fn drop(&mut self) {
+        if let Some((sender, thread)) = self.reaper.get_mut().unwrap().take() {
+            drop(sender);
+            let _ = thread.join();
+        }
         unsafe {
             let _ = self.raw.device_wait_idle();
             for sampler in self.bindless.samplers {
@@ -292,18 +329,14 @@ impl fmt::Debug for ImageInner {
 
 impl Drop for ImageInner {
     fn drop(&mut self) {
-        unsafe {
-            let dev = &self.dev.raw;
-            if let Some(view) = self.attach_view {
-                dev.destroy_image_view(view, None);
-            }
-            dev.destroy_image_view(self.sample_view, None);
-            dev.destroy_image(self.image, None);
-            for memory in &self.memory {
-                dev.free_memory(*memory, None);
-            }
-        }
-        self.dev.bindless.free.lock().unwrap().0.push(self.slot);
+        let reap = Reap {
+            views: [self.attach_view, Some(self.sample_view)],
+            image: self.image,
+            memory: std::mem::take(&mut self.memory),
+            slot: self.slot,
+        };
+        let reaper = self.dev.reaper.lock().unwrap();
+        reaper.as_ref().unwrap().0.send(reap).unwrap();
     }
 }
 
@@ -595,6 +628,7 @@ impl VulkanRenderer {
         let memory_properties = unsafe { instance.get_physical_device_memory_properties(phd.handle()) };
 
         let bindless = unsafe { create_bindless(&raw) }?;
+        let reaper = spawn_reaper(raw.clone(), bindless.free.clone());
         let dev = Arc::new(Device {
             phd: phd.clone(),
             external_memory_fd: khr::external_memory_fd::Device::new(instance, &raw),
@@ -604,6 +638,7 @@ impl VulkanRenderer {
             queue,
             queue_family,
             memory_properties,
+            reaper: Mutex::new(Some(reaper)),
             bindless,
         });
         let raw = &dev.raw;
@@ -1722,7 +1757,7 @@ unsafe fn create_bindless(raw: &ash::Device) -> Result<Bindless, VulkanError> {
         layout,
         set,
         samplers,
-        free: Mutex::new((Vec::new(), 0)),
+        free: Arc::new(Mutex::new((Vec::new(), 0))),
     })
 }
 
