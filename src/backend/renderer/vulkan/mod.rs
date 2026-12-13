@@ -671,6 +671,8 @@ pub struct VulkanRenderer {
     debug_flags: DebugFlags,
     /// Colour id frames draw into instead of their target's, see [`Self::set_output_color`].
     output_color: Option<u32>,
+    /// Scene frames compose in before their target is encoded, see [`Self::set_output_scene`].
+    output_scene: Option<VulkanTexture>,
 
     dmabuf_formats: DmabufFormats,
     mem_formats: Vec<Fourcc>,
@@ -726,6 +728,15 @@ impl VulkanRenderer {
     /// the frames they scan out.
     pub fn set_output_color(&mut self, color: Option<u32>) {
         self.output_color = color;
+    }
+
+    /// Makes the following frames compose in `scene` and encode it into their target at the end:
+    /// everything is drawn and blended in the scene's colour description (linear light for an
+    /// HDR output), and one pass converts the scene to the output's colour. The scene must be
+    /// renderable and of the target's size; it keeps the whole picture between frames, so the
+    /// damage of a frame only has to cover what changed since the previous one.
+    pub fn set_output_scene(&mut self, scene: Option<VulkanTexture>) {
+        self.output_scene = scene;
     }
 
     /// The transform between two colour ids, for colours computed on the CPU.
@@ -871,6 +882,7 @@ impl VulkanRenderer {
             upscale_filter: TextureFilter::Linear,
             debug_flags: DebugFlags::empty(),
             output_color: None,
+            output_scene: None,
             dmabuf_formats,
             mem_formats,
             dmabuf_textures: HashMap::new(),

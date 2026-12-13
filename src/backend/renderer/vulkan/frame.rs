@@ -69,7 +69,11 @@ pub struct VulkanFrame<'frame, 'buffer> {
     size: Size<i32, Physical>,
     /// Image drawn into, with the projection of the output saved while an offscreen target is active.
     current: Arc<ImageInner>,
-    /// Colour ids of the frame's target and of the image currently drawn into.
+    /// Image the frame composes in: the target, or the renderer's output scene.
+    base: Arc<ImageInner>,
+    /// Colour id the scene is encoded into when the frame composes in one.
+    encode: Option<u32>,
+    /// Colour ids of the image the frame composes in and of the image currently drawn into.
     target_color: u32,
     current_color: u32,
     saved_projection: Option<Matrix3<f32>>,
@@ -105,12 +109,27 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         let mut images = mem::take(&mut renderer.scratch_images);
         images.clear();
         images.push(target.image.clone());
-        let target_color = renderer
+        let output_color = renderer
             .output_color
             .unwrap_or_else(|| target.image.color.load(Ordering::Relaxed));
+        let scene = renderer
+            .output_scene
+            .as_ref()
+            .filter(|scene| scene.0.size == target.image.size)
+            .map(|scene| scene.0.clone());
+        let (base, target_color, encode) = match scene {
+            Some(scene) => {
+                images.push(scene.clone());
+                let color = scene.color.load(Ordering::Relaxed);
+                (scene, color, Some(output_color))
+            }
+            None => (target.image.clone(), output_color, None),
+        };
         Ok(VulkanFrame {
             renderer,
-            current: target.image.clone(),
+            current: base.clone(),
+            base,
+            encode,
             target_color,
             current_color: target_color,
             target,
@@ -214,12 +233,36 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         if let Some(projection) = self.saved_projection.take() {
             self.projection = projection;
         }
-        self.current = self.target.image.clone();
+        self.current = self.base.clone();
         self.current_color = self.target_color;
         self.ops.push(Op::Target {
-            image: self.target.image.clone(),
+            image: self.base.clone(),
             clear: None,
         });
+    }
+
+    /// Encodes the scene into the frame's target: one quad over the whole buffer, converted
+    /// from the scene's colour to the output's.
+    fn encode_scene(&mut self, output_color: u32) {
+        let size = self.target.image.size;
+        self.ops.push(Op::Target {
+            image: self.target.image.clone(),
+            clear: Some([0.0, 0.0, 0.0, 1.0]),
+        });
+        self.projection = projection((size.w, size.h).into(), Transform::Normal);
+        self.current = self.target.image.clone();
+        self.current_color = output_color;
+        let instance = Instance {
+            rect: [0.0, 0.0, size.w as f32, size.h as f32],
+            uv_x: [1.0 / size.w as f32, 0.0, 0.0, 0.0],
+            uv_y: [0.0, 1.0 / size.h as f32, 0.0, 0.0],
+            // Nearest: texel to pixel.
+            texture: self.base.slot,
+            flags: QUAD_TEXTURE,
+            alpha: 1.0,
+            ..Default::default()
+        };
+        self.draw_instance(VulkanPipeline::QUAD, &instance, &[]);
     }
 
     /// Copies `src_rect` of the image currently drawn into (or of `src`) to `dst_rect` of `dst`.
@@ -345,6 +388,9 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         if mem::replace(&mut self.finished, true) {
             return Ok(SyncPoint::signaled());
         }
+        if let Some(output_color) = self.encode {
+            self.encode_scene(output_color);
+        }
         let renderer = &mut *self.renderer;
         let dev = renderer.dev.clone();
         let raw = &dev.raw;
@@ -376,7 +422,7 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
             )
         };
 
-        let mut current = self.target.image.clone();
+        let mut current = self.base.clone();
         let mut pending_clear = None;
         let mut rendering = false;
         let mut bound = None;
