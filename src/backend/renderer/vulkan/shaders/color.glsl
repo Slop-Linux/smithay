@@ -42,7 +42,7 @@ vec3 tf_decode(vec3 e, uint tf) {
         v = pow(e, vec3(2.2));
     } else if (tf == 2u) {
         v = pow(e, vec3(2.4));
-    } else if (tf == 3u) {
+    } else if (tf == 3u || tf == 5u) {
         v = e;
     } else {
         vec3 p = pow(e, vec3(1.0 / PQ_M2));
@@ -61,7 +61,7 @@ vec3 tf_encode(vec3 l, uint tf) {
         v = pow(l, vec3(1.0 / 2.2));
     } else if (tf == 2u) {
         v = pow(l, vec3(1.0 / 2.4));
-    } else if (tf == 3u) {
+    } else if (tf == 3u || tf == 5u) {
         v = l;
     } else {
         vec3 p = pow(l, vec3(PQ_M1));

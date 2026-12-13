@@ -592,7 +592,7 @@ pub(super) fn send_information(info: &WpImageDescriptionInfoV1, description: &Co
         TransferFunction::Srgb => wp_color_manager_v1::TransferFunction::Srgb,
         TransferFunction::Gamma22 => wp_color_manager_v1::TransferFunction::Gamma22,
         TransferFunction::Bt1886 => wp_color_manager_v1::TransferFunction::Bt1886,
-        TransferFunction::Linear => wp_color_manager_v1::TransferFunction::ExtLinear,
+        TransferFunction::Linear | TransferFunction::Edr => wp_color_manager_v1::TransferFunction::ExtLinear,
         TransferFunction::St2084Pq => wp_color_manager_v1::TransferFunction::St2084Pq,
     };
     info.tf_named(tf);

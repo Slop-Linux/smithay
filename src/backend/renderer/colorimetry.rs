@@ -75,6 +75,10 @@ pub enum TransferFunction {
     Linear = 3,
     /// SMPTE ST 2084 (PQ); encoded 1.0 is 10000 cd/m².
     St2084Pq = 4,
+    /// Linear, extended, with encoded 1.0 the reference white and `max` the brightest content:
+    /// the half-float framebuffer of an HDR mode as CoreAnimation composes it, which the
+    /// display pipe places by its EDR factor.
+    Edr = 5,
 }
 
 /// Luminances of an encoding, in cd/m².
@@ -131,6 +135,7 @@ impl ColorDescription {
     fn scale(&self) -> f32 {
         match self.transfer {
             TransferFunction::St2084Pq => 10000.0 / self.luminances.reference,
+            TransferFunction::Edr => 1.0,
             _ => self.luminances.max / self.luminances.reference,
         }
     }
@@ -243,7 +248,7 @@ fn decode(e: f32, tf: u32) -> f32 {
         }
         1 => e.powf(2.2),
         2 => e.powf(2.4),
-        3 => e,
+        3 | 5 => e,
         _ => {
             let p = e.powf(1.0 / PQ_M2);
             ((p - PQ_C1).max(0.0) / (PQ_C2 - PQ_C3 * p)).powf(1.0 / PQ_M1)
@@ -264,7 +269,7 @@ fn encode(l: f32, tf: u32) -> f32 {
         }
         1 => l.powf(1.0 / 2.2),
         2 => l.powf(1.0 / 2.4),
-        3 => l,
+        3 | 5 => l,
         _ => {
             let p = l.powf(PQ_M1);
             ((PQ_C1 + PQ_C2 * p) / (1.0 + PQ_C3 * p)).powf(PQ_M2)
