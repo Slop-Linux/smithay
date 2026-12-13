@@ -6,13 +6,14 @@
 //! bindless array, so draws bind nothing per quad.
 //!
 //! Every image lives in `VK_IMAGE_LAYOUT_GENERAL`. Dmabufs are acquired from and released to
-//! `VK_QUEUE_FAMILY_FOREIGN_EXT` inside the frame's single command buffer. Memory buffers are uploaded
-//! with `VK_EXT_host_image_copy`. Each submission signals a timeline semaphore for resource
-//! retirement and a binary semaphore exported as the frame's sync_file.
+//! `VK_QUEUE_FAMILY_FOREIGN_EXT` inside the frame's single command buffer. Memory buffers are copied
+//! into a staging arena, and from it into their images at the start of the next submission. Each
+//! submission signals a timeline semaphore for resource retirement and a binary semaphore exported
+//! as the frame's sync_file.
 
 use std::{
     collections::{HashMap, VecDeque},
-    ffi::{c_void, CStr},
+    ffi::CStr,
     fmt,
     os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
     ptr::NonNull,
@@ -462,10 +463,12 @@ struct Submission {
     buffers: Vec<Arc<Readback>>,
 }
 
-/// Region copies larger than this, or into an image the GPU still uses, go through a staging
-/// buffer and the GPU: host image copies tile on the CPU at about 0.6-1.6 GB/s (a 1220x1196
-/// foot window took 10 ms on M4), a memcpy into a staging buffer at memory speed.
-const HOST_COPY_MAX_PIXELS: usize = 128 * 128;
+/// Uploads go through a staging arena and the GPU, not host image copies: those tile on the
+/// CPU at about 0.6-1.6 GB/s (a 1220x1196 foot window took 10 ms on M4) and cost 10-45 us even
+/// for a few hundred texels, where a memcpy into the arena runs at memory speed.
+const STAGING_ARENA: usize = 4 << 20;
+/// Free arenas kept for reuse.
+const STAGING_KEEP: usize = 4;
 
 /// A staging buffer copied into an image at the start of the next submission.
 struct PendingUpload {
@@ -496,6 +499,9 @@ pub struct VulkanRenderer {
     free_export_semaphores: Vec<vk::Semaphore>,
     free_buffers: Vec<HostBuffer>,
     pending_uploads: Vec<PendingUpload>,
+    /// The arena uploads are copied into until the next submission, and its used bytes.
+    staging: Option<(Arc<Readback>, usize)>,
+    free_staging: Vec<Arc<Readback>>,
     timeline: vk::Semaphore,
     timeline_value: u64,
     submissions: VecDeque<Submission>,
@@ -661,6 +667,8 @@ impl VulkanRenderer {
             free_export_semaphores: Vec::new(),
             free_buffers: Vec::new(),
             pending_uploads: Vec::new(),
+            staging: None,
+            free_staging: Vec::new(),
             timeline,
             timeline_value: 0,
             submissions: VecDeque::new(),
@@ -879,6 +887,11 @@ impl VulkanRenderer {
             self.free_wait_semaphores.extend(submission.wait_semaphores);
             self.free_export_semaphores.push(submission.export_semaphore);
             self.free_buffers.extend(submission.buffer);
+            for buffer in submission.buffers {
+                if buffer.staging && self.free_staging.len() < STAGING_KEEP && Arc::strong_count(&buffer) == 1 {
+                    self.free_staging.push(buffer);
+                }
+            }
         }
         self.dmabuf_textures.retain(|weak, _| !weak.is_gone());
         self.dmabuf_targets.retain(|weak, _| !weak.is_gone());
@@ -1363,6 +1376,7 @@ impl VulkanRenderer {
             memory,
             ptr,
             len: len as usize,
+            staging: false,
         });
 
         let mut images = vec![image.clone()];
@@ -1473,61 +1487,53 @@ impl VulkanRenderer {
         let (_, _, bpp) = format_info(image.fourcc)?;
         let bpp = bpp as usize;
         let offset = (region.loc.y as usize * row_length as usize + region.loc.x as usize) * bpp;
-        let completed = unsafe { self.dev.raw.get_semaphore_counter_value(self.timeline) }?;
-        let pixels = region.size.w as usize * region.size.h as usize;
-        if pixels > HOST_COPY_MAX_PIXELS || image.last_use.load(Ordering::Acquire) > completed {
-            let row = region.size.w as usize * bpp;
-            let staging = self.staging_buffer(row * region.size.h as usize)?;
-            for y in 0..region.size.h as usize {
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        data.add(offset + y * row_length as usize * bpp),
-                        (staging.ptr as *mut u8).add(y * row),
-                        row,
-                    )
-                };
-            }
-            self.pending_uploads.push(PendingUpload {
-                image: image.clone(),
-                staging,
-                copy: vk::BufferImageCopy2::default()
-                    .image_subresource(COLOR_LAYERS)
-                    .image_offset(vk::Offset3D {
-                        x: region.loc.x,
-                        y: region.loc.y,
-                        z: 0,
-                    })
-                    .image_extent(vk::Extent3D {
-                        width: region.size.w as u32,
-                        height: region.size.h as u32,
-                        depth: 1,
-                    }),
-            });
-            return Ok(());
+        let row = region.size.w as usize * bpp;
+        let (staging, at) = self.staging_alloc(row * region.size.h as usize)?;
+        for y in 0..region.size.h as usize {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    data.add(offset + y * row_length as usize * bpp),
+                    (staging.ptr as *mut u8).add(at + y * row),
+                    row,
+                )
+            };
         }
-        let regions = [vk::MemoryToImageCopyEXT::default()
-            .host_pointer(unsafe { data.add(offset) } as *const c_void)
-            .memory_row_length(row_length)
-            .image_subresource(COLOR_LAYERS)
-            .image_offset(vk::Offset3D {
-                x: region.loc.x,
-                y: region.loc.y,
-                z: 0,
-            })
-            .image_extent(vk::Extent3D {
-                width: region.size.w as u32,
-                height: region.size.h as u32,
-                depth: 1,
-            })];
-        unsafe {
-            self.dev.host_image_copy.copy_memory_to_image(
-                &vk::CopyMemoryToImageInfoEXT::default()
-                    .dst_image(image.image)
-                    .dst_image_layout(vk::ImageLayout::GENERAL)
-                    .regions(&regions),
-            )
-        }?;
+        self.pending_uploads.push(PendingUpload {
+            image: image.clone(),
+            staging,
+            copy: vk::BufferImageCopy2::default()
+                .buffer_offset(at as u64)
+                .image_subresource(COLOR_LAYERS)
+                .image_offset(vk::Offset3D {
+                    x: region.loc.x,
+                    y: region.loc.y,
+                    z: 0,
+                })
+                .image_extent(vk::Extent3D {
+                    width: region.size.w as u32,
+                    height: region.size.h as u32,
+                    depth: 1,
+                }),
+        });
         Ok(())
+    }
+
+    /// `len` bytes in the current staging arena, 16-aligned: in a new or reused arena when the
+    /// current one is full.
+    fn staging_alloc(&mut self, len: usize) -> Result<(Arc<Readback>, usize), VulkanError> {
+        if let Some((arena, used)) = self.staging.as_mut() {
+            let at = used.next_multiple_of(16);
+            if at + len <= arena.len {
+                *used = at + len;
+                return Ok((arena.clone(), at));
+            }
+        }
+        let arena = match self.free_staging.iter().position(|arena| arena.len >= len) {
+            Some(index) => self.free_staging.swap_remove(index),
+            None => self.staging_buffer(len.max(STAGING_ARENA))?,
+        };
+        self.staging = Some((arena.clone(), len));
+        Ok((arena, 0))
     }
 
     /// A mapped host buffer to copy from.
@@ -1563,6 +1569,7 @@ impl VulkanRenderer {
             memory,
             ptr,
             len,
+            staging: true,
         }))
     }
 
@@ -1592,8 +1599,11 @@ impl VulkanRenderer {
                 )
             };
             images.push(upload.image);
-            buffers.push(upload.staging);
+            if !buffers.iter().any(|b| Arc::ptr_eq(b, &upload.staging)) {
+                buffers.push(upload.staging);
+            }
         }
+        self.staging = None;
         let barrier = [vk::MemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::COPY)
             .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
@@ -1810,6 +1820,8 @@ pub(super) struct Readback {
     memory: vk::DeviceMemory,
     ptr: *const u8,
     len: usize,
+    /// A staging arena, reused once its submissions retire.
+    staging: bool,
 }
 
 // The mapping is only read after the GPU signals the copy done.
@@ -1961,8 +1973,8 @@ impl ImportMem for VulkanRenderer {
             });
         }
         let mut image = self.create_image(format, size, vk::ImageUsageFlags::TRANSFER_SRC)?;
-        self.upload(&image, data.as_ptr(), size.w as u32, Rectangle::from_size(size))?;
         Arc::get_mut(&mut image).unwrap().y_inverted = flipped;
+        self.upload(&image, data.as_ptr(), size.w as u32, Rectangle::from_size(size))?;
         Ok(VulkanTexture::new(image))
     }
 
