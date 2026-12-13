@@ -34,9 +34,14 @@ layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer In
     Instance quads[];
 };
 
+#include "color.glsl"
+
 layout(push_constant, scalar) uniform PushConstants {
     // Drawing space → clip space.
     vec4 proj_x;
     vec4 proj_y;
     Instances instances;
+    Colors colors;
+    // Colour id of the image drawn into.
+    uint target;
 } pc;

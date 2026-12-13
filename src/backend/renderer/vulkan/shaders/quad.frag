@@ -28,7 +28,8 @@ void main() {
     if ((quad.flags & QUAD_TEXTURE) != 0u) {
         uint slot = quad.texture & 0xffffffu;
         uint sampler_index = quad.texture >> 24;
-        color = texture(nonuniformEXT(sampler2D(textures[slot], samplers[sampler_index])), v_uv) * quad.alpha;
+        color = texture(nonuniformEXT(sampler2D(textures[slot], samplers[sampler_index])), v_uv);
+        color = color_convert(pc.colors, color, pc.colors.slot_colors[slot], pc.target) * quad.alpha;
         if ((quad.flags & QUAD_TINT) != 0u) {
             color = color * (1.0 - quad.color.a) + quad.color;
         }

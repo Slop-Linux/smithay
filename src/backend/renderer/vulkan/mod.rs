@@ -18,7 +18,7 @@ use std::{
     os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
     ptr::NonNull,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc, Arc, Mutex,
     },
 };
@@ -38,6 +38,7 @@ use crate::{
             Buffer, Format as DrmFormat, Fourcc, Modifier,
         },
         renderer::{
+            colorimetry::{ColorDescription, ColorTransform},
             sync::{Fence, Interrupted, SyncPoint},
             Bind, ContextId, DebugFlags, ExportMem, ImportDma, ImportMem, Offscreen, Renderer, RendererSuper,
             Texture, TextureFilter, TextureMapping,
@@ -168,6 +169,122 @@ struct PushConstants {
     proj_x: [f32; 4],
     proj_y: [f32; 4],
     instances: u64,
+    /// Address of the device's [`ColorTable`].
+    colors: u64,
+    /// Colour id of the image drawn into.
+    target: u32,
+}
+
+/// Colour descriptions the device has seen, at most this many at once.
+const MAX_COLORS: usize = 64;
+/// Offset of the per-slot colour ids in the [`ColorTable`] buffer, after `MAX_COLORS²` transforms.
+const SLOT_COLORS_OFFSET: usize = MAX_COLORS * MAX_COLORS * std::mem::size_of::<ColorTransform>();
+
+/// The colour descriptions in use and the transforms between every pair, with the description of
+/// every bindless slot, in one host-visible buffer the shaders read (`Colors` in the GLSL). Id 0 is
+/// sRGB.
+pub(super) struct ColorTable {
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    ptr: NonNull<u8>,
+    address: u64,
+    /// Registered descriptions and the next id to recycle once all are taken.
+    descriptions: Mutex<(Vec<ColorDescription>, usize)>,
+}
+
+// The mapping is only written under the lock or for a slot the writer owns.
+unsafe impl Send for ColorTable {}
+unsafe impl Sync for ColorTable {}
+
+impl ColorTable {
+    fn new(raw: &ash::Device, memory_properties: &vk::PhysicalDeviceMemoryProperties) -> Result<Self, VulkanError> {
+        let size = SLOT_COLORS_OFFSET + MAX_TEXTURES as usize * 4;
+        let buffer = unsafe {
+            raw.create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(size as u64)
+                    .usage(vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                None,
+            )
+        }?;
+        let requirements = unsafe { raw.get_buffer_memory_requirements(buffer) };
+        let flags = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let memory_type = (0..memory_properties.memory_type_count)
+            .find(|&i| {
+                requirements.memory_type_bits & (1 << i) != 0
+                    && memory_properties.memory_types[i as usize].property_flags.contains(flags)
+            })
+            .ok_or(VulkanError::NoMemoryType)?;
+        let mut allocate_flags =
+            vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let memory = unsafe {
+            raw.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(requirements.size)
+                    .memory_type_index(memory_type)
+                    .push_next(&mut allocate_flags),
+                None,
+            )
+        }?;
+        unsafe { raw.bind_buffer_memory(buffer, memory, 0) }?;
+        let ptr = unsafe { raw.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }?;
+        let address = unsafe { raw.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
+        let table = Self {
+            buffer,
+            memory,
+            ptr: NonNull::new(ptr as *mut u8).unwrap(),
+            address,
+            descriptions: Mutex::new((Vec::new(), 1)),
+        };
+        table.id(&ColorDescription::SRGB);
+        Ok(table)
+    }
+
+    fn write_transform(&self, src: usize, dst: usize, transform: ColorTransform) {
+        unsafe {
+            (self.ptr.as_ptr() as *mut ColorTransform)
+                .add(src * MAX_COLORS + dst)
+                .write(transform)
+        };
+    }
+
+    /// The id of `description`, registering it and its transforms if it is new. When all ids are
+    /// taken, the oldest registration after sRGB is replaced.
+    fn id(&self, description: &ColorDescription) -> u32 {
+        let mut guard = self.descriptions.lock().unwrap();
+        let (descriptions, next) = &mut *guard;
+        if let Some(id) = descriptions.iter().position(|d| d == description) {
+            return id as u32;
+        }
+        let id = if descriptions.len() < MAX_COLORS {
+            descriptions.push(*description);
+            descriptions.len() - 1
+        } else {
+            let id = *next;
+            *next = if id + 1 == MAX_COLORS { 1 } else { id + 1 };
+            descriptions[id] = *description;
+            id
+        };
+        for (other, existing) in descriptions.iter().enumerate() {
+            self.write_transform(id, other, ColorTransform::new(description, existing));
+            self.write_transform(other, id, ColorTransform::new(existing, description));
+        }
+        id as u32
+    }
+
+    fn transform(&self, src: u32, dst: u32) -> ColorTransform {
+        let guard = self.descriptions.lock().unwrap();
+        ColorTransform::new(&guard.0[src as usize], &guard.0[dst as usize])
+    }
+
+    fn set_slot(&self, slot: u32, id: u32) {
+        unsafe {
+            (self.ptr.as_ptr().add(SLOT_COLORS_OFFSET) as *mut u32)
+                .add(slot as usize)
+                .write(id)
+        };
+    }
 }
 
 pub(super) struct Bindless {
@@ -220,6 +337,7 @@ pub(super) struct Device {
     external_semaphore_fd: khr::external_semaphore_fd::Device,
     host_image_copy: ext::host_image_copy::Device,
     bindless: Bindless,
+    colors: ColorTable,
     reaper: Mutex<Option<(mpsc::Sender<Reap>, std::thread::JoinHandle<()>)>>,
 }
 
@@ -243,6 +361,8 @@ impl Drop for Device {
             for sampler in self.bindless.samplers {
                 self.raw.destroy_sampler(sampler, None);
             }
+            self.raw.destroy_buffer(self.colors.buffer, None);
+            self.raw.free_memory(self.colors.memory, None);
             self.raw.destroy_descriptor_pool(self.bindless.pool, None);
             self.raw.destroy_descriptor_set_layout(self.bindless.layout, None);
             self.raw.destroy_device(None);
@@ -286,6 +406,7 @@ impl Device {
             .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
             .image_info(&image_info)];
         unsafe { self.raw.update_descriptor_sets(&write, &[]) };
+        self.colors.set_slot(slot, 0);
         slot
     }
 }
@@ -303,6 +424,8 @@ pub(super) struct ImageInner {
     sample_view: vk::ImageView,
     attach_view: Option<vk::ImageView>,
     slot: u32,
+    /// Colour id of the contents.
+    color: AtomicU32,
     format: vk::Format,
     fourcc: Fourcc,
     size: Size<i32, BufferCoord>,
@@ -546,6 +669,8 @@ pub struct VulkanRenderer {
     downscale_filter: TextureFilter,
     upscale_filter: TextureFilter,
     debug_flags: DebugFlags,
+    /// Colour id frames draw into instead of their target's, see [`Self::set_output_color`].
+    output_color: Option<u32>,
 
     dmabuf_formats: DmabufFormats,
     mem_formats: Vec<Fourcc>,
@@ -578,6 +703,36 @@ fn spirv(bytes: &[u8]) -> Vec<u32> {
 }
 
 impl VulkanRenderer {
+    /// The id of a colour description on this renderer's device. Id 0 is sRGB, the description
+    /// of every texture until [`Self::set_texture_color`] changes it.
+    pub fn color_id(&self, description: &ColorDescription) -> u32 {
+        self.dev.colors.id(description)
+    }
+
+    /// Sets the colour description of a texture's contents, by [`Self::color_id`]. Drawing it
+    /// converts from this to the description of the target; drawing into it converts to this.
+    pub fn set_texture_color(&self, texture: &VulkanTexture, color: u32) {
+        texture.0.color.store(color, Ordering::Relaxed);
+        self.dev.colors.set_slot(texture.0.slot, color);
+    }
+
+    /// The colour id of a texture's contents.
+    pub fn texture_color(&self, texture: &VulkanTexture) -> u32 {
+        texture.0.color.load(Ordering::Relaxed)
+    }
+
+    /// Makes the following frames draw into the given colour description, whatever their target
+    /// is; `None` returns to the target's own. Compositors set the output's description around
+    /// the frames they scan out.
+    pub fn set_output_color(&mut self, color: Option<u32>) {
+        self.output_color = color;
+    }
+
+    /// The transform between two colour ids, for colours computed on the CPU.
+    pub fn color_transform(&self, src: u32, dst: u32) -> ColorTransform {
+        self.dev.colors.transform(src, dst)
+    }
+
     /// Creates a renderer on the given physical device.
     pub fn new(phd: &PhysicalDevice) -> Result<Self, VulkanError> {
         if phd.api_version() < Version::VERSION_1_4 {
@@ -629,6 +784,7 @@ impl VulkanRenderer {
 
         let bindless = unsafe { create_bindless(&raw) }?;
         let reaper = spawn_reaper(raw.clone(), bindless.free.clone());
+        let colors = ColorTable::new(&raw, &memory_properties)?;
         let dev = Arc::new(Device {
             phd: phd.clone(),
             external_memory_fd: khr::external_memory_fd::Device::new(instance, &raw),
@@ -640,6 +796,7 @@ impl VulkanRenderer {
             memory_properties,
             reaper: Mutex::new(Some(reaper)),
             bindless,
+            colors,
         });
         let raw = &dev.raw;
 
@@ -713,6 +870,7 @@ impl VulkanRenderer {
             downscale_filter: TextureFilter::Linear,
             upscale_filter: TextureFilter::Linear,
             debug_flags: DebugFlags::empty(),
+            output_color: None,
             dmabuf_formats,
             mem_formats,
             dmabuf_textures: HashMap::new(),
@@ -1199,6 +1357,7 @@ impl VulkanRenderer {
             sample_view,
             attach_view,
             slot,
+            color: AtomicU32::new(0),
             format,
             fourcc,
             size,
@@ -2039,8 +2198,8 @@ impl ImportMem for VulkanRenderer {
 }
 
 #[cfg(feature = "wayland_frontend")]
-impl ImportMemWl for VulkanRenderer {
-    fn import_shm_buffer(
+impl VulkanRenderer {
+    fn import_shm_untagged(
         &mut self,
         buffer: &wl_buffer::WlBuffer,
         surface: Option<&SurfaceData>,
@@ -2100,6 +2259,31 @@ impl ImportMemWl for VulkanRenderer {
             Ok(VulkanTexture::new(image))
         })?
     }
+}
+
+#[cfg(feature = "wayland_frontend")]
+impl VulkanRenderer {
+    /// Gives a texture imported for a surface the surface's colour description.
+    fn tag_surface_color(&self, texture: &VulkanTexture, surface: Option<&SurfaceData>) {
+        let description = surface
+            .and_then(crate::wayland::color_management::surface_color)
+            .unwrap_or(ColorDescription::SRGB);
+        self.set_texture_color(texture, self.color_id(&description));
+    }
+}
+
+#[cfg(feature = "wayland_frontend")]
+impl ImportMemWl for VulkanRenderer {
+    fn import_shm_buffer(
+        &mut self,
+        buffer: &wl_buffer::WlBuffer,
+        surface: Option<&SurfaceData>,
+        damage: &[Rectangle<i32, BufferCoord>],
+    ) -> Result<VulkanTexture, VulkanError> {
+        let texture = self.import_shm_untagged(buffer, surface, damage)?;
+        self.tag_surface_color(&texture, surface);
+        Ok(texture)
+    }
 
     fn shm_formats(&self) -> Box<dyn Iterator<Item = wl_shm::Format>> {
         Box::new(
@@ -2136,7 +2320,19 @@ impl ImportDma for VulkanRenderer {
 }
 
 #[cfg(feature = "wayland_frontend")]
-impl ImportDmaWl for VulkanRenderer {}
+impl ImportDmaWl for VulkanRenderer {
+    fn import_dma_buffer(
+        &mut self,
+        buffer: &wl_buffer::WlBuffer,
+        surface: Option<&SurfaceData>,
+        damage: &[Rectangle<i32, BufferCoord>],
+    ) -> Result<VulkanTexture, VulkanError> {
+        let dmabuf = crate::wayland::dmabuf::get_dmabuf(buffer).expect("import_dma_buffer without checking buffer type?");
+        let texture = self.import_dmabuf(dmabuf, Some(damage))?;
+        self.tag_surface_color(&texture, surface);
+        Ok(texture)
+    }
+}
 
 #[cfg(all(feature = "wayland_frontend", feature = "backend_egl", feature = "use_system_lib"))]
 impl crate::backend::renderer::ImportEgl for VulkanRenderer {

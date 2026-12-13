@@ -132,6 +132,7 @@ fn vulkan_shaders() {
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     let dir = PathBuf::from("src/backend/renderer/vulkan/shaders");
     println!("cargo:rerun-if-changed={}", dir.join("common.glsl").display());
+    println!("cargo:rerun-if-changed={}", dir.join("color.glsl").display());
     for name in ["quad.vert", "quad.frag"] {
         let source = dir.join(name);
         println!("cargo:rerun-if-changed={}", source.display());

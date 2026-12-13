@@ -1,4 +1,8 @@
-use std::{mem, os::fd::OwnedFd, sync::Arc};
+use std::{
+    mem,
+    os::fd::OwnedFd,
+    sync::{atomic::Ordering, Arc},
+};
 
 use ash::vk;
 use cgmath::{Matrix3, SquareMatrix, Vector2};
@@ -21,6 +25,8 @@ enum Op {
         stride: usize,
         count: u32,
         proj: [[f32; 4]; 2],
+        /// Colour id of the image drawn into.
+        target: u32,
     },
     Clear {
         color: [f32; 4],
@@ -63,6 +69,9 @@ pub struct VulkanFrame<'frame, 'buffer> {
     size: Size<i32, Physical>,
     /// Image drawn into, with the projection of the output saved while an offscreen target is active.
     current: Arc<ImageInner>,
+    /// Colour ids of the frame's target and of the image currently drawn into.
+    target_color: u32,
+    current_color: u32,
     saved_projection: Option<Matrix3<f32>>,
     clip: Option<RoundedClip>,
     instances: Vec<u8>,
@@ -96,9 +105,14 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         let mut images = mem::take(&mut renderer.scratch_images);
         images.clear();
         images.push(target.image.clone());
+        let target_color = renderer
+            .output_color
+            .unwrap_or_else(|| target.image.color.load(Ordering::Relaxed));
         Ok(VulkanFrame {
             renderer,
             current: target.image.clone(),
+            target_color,
+            current_color: target_color,
             target,
             projection: projection(size, transform),
             transform,
@@ -126,6 +140,7 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         }
         let bytes = as_bytes(instance);
         let proj = proj_rows(&self.projection);
+        let target = self.current_color;
         let end = self.instances.len();
         if let Some(Op::Draw {
             pipeline: last,
@@ -133,9 +148,15 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
             stride,
             count,
             proj: last_proj,
+            target: last_target,
         }) = self.ops.last_mut()
         {
-            if *last == pipeline && *stride == bytes.len() && *offset + *count as usize * *stride == end && *last_proj == proj {
+            if *last == pipeline
+                && *stride == bytes.len()
+                && *offset + *count as usize * *stride == end
+                && *last_proj == proj
+                && *last_target == target
+            {
                 *count += 1;
                 self.instances.extend_from_slice(bytes);
                 return;
@@ -150,6 +171,7 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
             stride: bytes.len(),
             count: 1,
             proj,
+            target,
         });
     }
 
@@ -173,9 +195,11 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         self.saved_projection.get_or_insert(self.projection);
         self.projection = projection;
         self.current = texture.0.clone();
+        self.current_color = texture.0.color.load(Ordering::Relaxed);
+        let clear = clear.map(|color| self.from_srgb(color.components()));
         self.ops.push(Op::Target {
             image: texture.0.clone(),
-            clear: clear.map(|color| color.components()),
+            clear,
         });
         Ok(())
     }
@@ -191,6 +215,7 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
             self.projection = projection;
         }
         self.current = self.target.image.clone();
+        self.current_color = self.target_color;
         self.ops.push(Op::Target {
             image: self.target.image.clone(),
             clear: None,
@@ -216,6 +241,19 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
             dst_rect,
             filter,
         });
+    }
+
+    /// Converts a premultiplied sRGB colour to the description of the image drawn into.
+    pub fn from_srgb(&self, color: [f32; 4]) -> [f32; 4] {
+        if self.current_color == 0 {
+            return color;
+        }
+        self.renderer.color_transform(0, self.current_color).apply(color)
+    }
+
+    /// Colour id of the image currently drawn into.
+    pub fn current_color(&self) -> u32 {
+        self.current_color
     }
 
     /// Size of the image currently drawn into, in buffer space.
@@ -271,7 +309,7 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         clip: Option<RoundedClip>,
     ) {
         let mut instance = Instance {
-            color,
+            color: self.from_srgb(color),
             alpha: 1.0,
             ..Default::default()
         };
@@ -409,6 +447,7 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
                             offset,
                             count,
                             proj,
+                            target,
                             ..
                         } => {
                             let handle = renderer.pipeline(*pipeline, current.format)?;
@@ -420,6 +459,8 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
                                 proj_x: proj[0],
                                 proj_y: proj[1],
                                 instances: address + *offset as u64,
+                                colors: dev.colors.address,
+                                target: *target,
                             };
                             unsafe {
                                 raw.cmd_push_constants(
@@ -616,10 +657,12 @@ impl Frame for VulkanFrame<'_, '_> {
             })
             .collect::<Vec<_>>();
         if !rects.is_empty() {
-            self.ops.push(Op::Clear {
-                color: color.components(),
-                rects,
-            });
+            let color = if self.target_color == 0 {
+                color.components()
+            } else {
+                self.renderer.color_transform(0, self.target_color).apply(color.components())
+            };
+            self.ops.push(Op::Clear { color, rects });
         }
         Ok(())
     }

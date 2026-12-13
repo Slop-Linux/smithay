@@ -37,6 +37,7 @@ pub mod pixman;
 pub mod vulkan;
 
 mod color;
+pub mod colorimetry;
 pub use color::Color32F;
 
 use crate::backend::allocator::{Format, Fourcc, dmabuf::Dmabuf};
